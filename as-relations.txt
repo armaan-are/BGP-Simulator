@@ -1,0 +1,7 @@
+# provider customer relationships
+1 2 -1
+1 3 -1
+2 4 -1
+
+# peer relationship
+3 4 0

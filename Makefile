@@ -1,0 +1,59 @@
+# Compiler
+CXX = g++
+
+# Flags
+CXXFLAGS = -std=c++23 -Wall -g -Iinclude
+
+# Target
+TARGET = simulator
+
+# Directories
+SRC_DIR = src
+BUILD_DIR = build
+
+# Source files (exclude tests.cpp)
+SRC = $(filter-out $(SRC_DIR)/tests.cpp, $(wildcard $(SRC_DIR)/*.cpp))
+OBJ = $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(SRC))
+
+# Default target
+all: $(TARGET)
+
+# Link main program
+$(TARGET): $(OBJ)
+	$(CXX) $(CXXFLAGS) $(OBJ) -o $(TARGET)
+
+# Compile rule
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp
+	mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+# Run
+run: $(TARGET)
+	./$(TARGET)
+
+# Debug
+print:
+	@echo "SRC files: $(SRC)"
+	@echo "OBJ files: $(OBJ)"
+
+# =========================
+# TEST BUILD
+# =========================
+
+TEST_OBJ = build/AS.o build/Graph.o build/parser.o build/tests.o
+
+build/tests.o: src/tests.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -c src/tests.cpp -o build/tests.o
+
+test: $(TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $(TEST_OBJ) -o test_runner
+
+# =========================
+# CLEAN
+# =========================
+
+clean:
+	rm -rf $(BUILD_DIR) $(TARGET) test_runner
+
+rebuild: clean all
