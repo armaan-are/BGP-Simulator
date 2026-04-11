@@ -7,9 +7,9 @@ class AS {
 public:
     int asn;
 
-    std::vector<std::shared_ptr<AS>> providers;
-    std::vector<std::shared_ptr<AS>> customers;
-    std::vector<std::shared_ptr<AS>> peers;
+    std::vector<std::weak_ptr<AS>> providers;
+    std::vector<std::weak_ptr<AS>> customers;
+    std::vector<std::weak_ptr<AS>> peers;
 
-    AS(int asn);
+    explicit AS(int asn);
 };

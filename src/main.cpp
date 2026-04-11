@@ -1,40 +1,46 @@
 #include <iostream>
+#include <exception>
 #include "Graph.h"
 #include "Parser.h"
 
-void printGraph(Graph& graph) {
-    for (auto& [asn, node] : graph.nodes) {
-        std::cout << "AS " << asn << "\n";
+namespace {
+constexpr int EXIT_PARSE_ERROR = 1;
+constexpr int EXIT_HIERARCHY_CYCLE = 2;
+}
 
-        std::cout << "  Providers: ";
-        for (auto& p : node->providers)
-            std::cout << p->asn << " ";
+void printGraphSummary(const Graph& graph) {
+    std::size_t providerCustomerEdges = 0;
+    std::size_t peerEdges = 0;
 
-        std::cout << "\n  Customers: ";
-        for (auto& c : node->customers)
-            std::cout << c->asn << " ";
-
-        std::cout << "\n  Peers: ";
-        for (auto& p : node->peers)
-            std::cout << p->asn << " ";
-
-        std::cout << "\n\n";
+    for (const auto& [asn, node] : graph.nodes) {
+        (void)asn;
+        providerCustomerEdges += node->customers.size();
+        peerEdges += node->peers.size();
     }
+
+    std::cout << "AS count: " << graph.nodes.size() << "\n";
+    std::cout << "Provider/customer edges: " << providerCustomerEdges << "\n";
+    std::cout << "Peer edges: " << (peerEdges / 2) << "\n";
 }
 
 int main() {
     Graph graph;
 
-    Parser::parseFile("as-relations.txt", graph);
+    try {
+        Parser::parseFile("data/as_graph.txt", graph);
+    } catch (const std::exception& ex) {
+        std::cerr << ex.what() << "\n";
+        return EXIT_PARSE_ERROR;
+    }
 
     if (graph.hasCycle()) {
-        std::cerr << "Error: Cycle detected\n";
-        return 1;
+        std::cerr << "Error: provider/customer cycle detected\n";
+        return EXIT_HIERARCHY_CYCLE;
     }
 
     std::cout << "Graph built successfully!\n\n";
 
-    printGraph(graph);
+    printGraphSummary(graph);
 
     return 0;
 }

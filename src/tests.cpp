@@ -1,5 +1,7 @@
 #include <iostream>
 #include <cassert>
+#include <fstream>
+#include <cstdio>
 #include "Graph.h"
 #include "Parser.h"
 
@@ -69,6 +71,9 @@ void test_parser() {
     Parser::parseFile("as-relations.txt", g);
 
     assert(!g.nodes.empty());
+    assert(g.nodes.size() == 4);
+    assert(g.nodes[1]->customers.size() == 2);
+    assert(g.nodes[3]->peers.size() == 1);
 
     std::cout << "✅ test_parser passed\n";
 }
@@ -84,8 +89,8 @@ void test_peer_symmetry() {
     assert(g.nodes[10]->peers.size() == 1);
     assert(g.nodes[20]->peers.size() == 1);
 
-    assert(g.nodes[10]->peers[0]->asn == 20);
-    assert(g.nodes[20]->peers[0]->asn == 10);
+    assert(g.nodes[10]->peers[0].lock()->asn == 20);
+    assert(g.nodes[20]->peers[0].lock()->asn == 10);
 
     std::cout << "✅ test_peer_symmetry passed\n";
 }
@@ -104,6 +109,32 @@ void test_disconnected_graph() {
     std::cout << "✅ test_disconnected_graph passed\n";
 }
 
+// ==================================
+// Test 7: CAIDA Pipe Format Parsing
+// ==================================
+void test_pipe_delimited_parser() {
+    const char* filename = "test-caida-relations.txt";
+    {
+        std::ofstream out(filename);
+        out << "# comment\n";
+        out << "11|22|-1|bgp\n";
+        out << "22|33|0|bgp\n";
+    }
+
+    Graph g;
+    Parser::parseFile(filename, g);
+
+    assert(g.nodes.size() == 3);
+    assert(g.nodes[11]->customers.size() == 1);
+    assert(g.nodes[22]->providers.size() == 1);
+    assert(g.nodes[22]->peers.size() == 1);
+    assert(g.nodes[33]->peers.size() == 1);
+
+    std::remove(filename);
+
+    std::cout << "✅ test_pipe_delimited_parser passed\n";
+}
+
 // =========================
 // MAIN TEST RUNNER
 // =========================
@@ -114,6 +145,7 @@ int main() {
     test_parser();
     test_peer_symmetry();
     test_disconnected_graph();
+    test_pipe_delimited_parser();
 
     std::cout << "\n🎉 All tests passed!\n";
     return 0;

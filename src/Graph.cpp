@@ -1,10 +1,11 @@
 #include "Graph.h"
 
 std::shared_ptr<AS> Graph::getOrCreateAS(int asn) {
-    if (nodes.find(asn) == nodes.end()) {
-        nodes[asn] = std::make_shared<AS>(asn);
+    auto [it, inserted] = nodes.try_emplace(asn, nullptr);
+    if (inserted) {
+        it->second = std::make_shared<AS>(asn);
     }
-    return nodes[asn];
+    return it->second;
 }
 
 void Graph::addProviderCustomer(int provider, int customer) {
@@ -23,35 +24,45 @@ void Graph::addPeer(int as1, int as2) {
     b->peers.push_back(a);
 }
 
-#include <unordered_set>
-
-bool dfsCycle(std::shared_ptr<AS> node,
-              std::unordered_set<int>& visiting,
-              std::unordered_set<int>& visited) {
-
-    if (visiting.count(node->asn)) return true;
-    if (visited.count(node->asn)) return false;
-
-    visiting.insert(node->asn);
-
-    for (auto& provider : node->providers) {
-        if (dfsCycle(provider, visiting, visited)) return true;
-    }
-
-    visiting.erase(node->asn);
-    visited.insert(node->asn);
-
-    return false;
-}
+#include <queue>
 
 bool Graph::hasCycle() {
-    std::unordered_set<int> visiting;
-    std::unordered_set<int> visited;
+    std::unordered_map<int, std::size_t> indegree;
+    indegree.reserve(nodes.size());
 
-    for (auto& pair : nodes) {
-        if (dfsCycle(pair.second, visiting, visited)) {
-            return true;
+    std::queue<std::shared_ptr<AS>> ready;
+
+    for (const auto& [asn, node] : nodes) {
+        indegree.emplace(asn, node->providers.size());
+        if (node->providers.empty()) {
+            ready.push(node);
         }
     }
-    return false;
+
+    std::size_t visitedCount = 0;
+
+    while (!ready.empty()) {
+        auto node = ready.front();
+        ready.pop();
+        ++visitedCount;
+
+        for (const auto& weakCustomer : node->customers) {
+            auto customer = weakCustomer.lock();
+            if (!customer) {
+                continue;
+            }
+
+            auto indegreeIt = indegree.find(customer->asn);
+            if (indegreeIt == indegree.end() || indegreeIt->second == 0) {
+                continue;
+            }
+
+            --indegreeIt->second;
+            if (indegreeIt->second == 0) {
+                ready.push(customer);
+            }
+        }
+    }
+
+    return visitedCount != nodes.size();
 }
