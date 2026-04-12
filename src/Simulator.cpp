@@ -1,14 +1,47 @@
 #include "Simulator.h"
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <stdexcept>
-#include <tuple>
+#include <string_view>
 #include <vector>
 
 #include "Parser.h"
 
 namespace Simulator {
+
+namespace {
+constexpr std::size_t OUTPUT_BUFFER_LIMIT = 1 << 20;
+
+void appendInt(std::string& buffer, int value) {
+    char digits[32];
+    const auto [ptr, ec] = std::to_chars(std::begin(digits), std::end(digits), value);
+    if (ec != std::errc()) {
+        throw std::runtime_error("Failed to format integer output");
+    }
+    buffer.append(digits, ptr);
+}
+
+void appendASPath(std::string& buffer, const std::vector<int>& path) {
+    buffer += "\"(";
+    for (std::size_t i = path.size(); i > 0; --i) {
+        if (i != path.size()) {
+            buffer += ", ";
+        }
+        appendInt(buffer, path[i - 1]);
+    }
+    if (path.size() == 1) {
+        buffer += ",";
+    }
+    buffer += ")\"";
+}
+
+void flushBuffer(std::ofstream& out, std::string& buffer) {
+    out.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    buffer.clear();
+}
+}
 
 Graph buildGraph(const DatasetPaths& paths) {
     Graph graph;
@@ -24,45 +57,58 @@ Graph buildGraph(const DatasetPaths& paths) {
     return graph;
 }
 
-std::string formatASPath(const std::deque<int>& path) {
-    std::string result = "\"(";
-    for (std::size_t i = 0; i < path.size(); ++i) {
-        if (i > 0) {
-            result += ", ";
-        }
-        result += std::to_string(path[i]);
-    }
-    if (path.size() == 1) {
-        result += ",";
-    }
-    result += ")\"";
-    return result;
-}
-
 void dumpCSV(const Graph& graph, const std::string& filename) {
     std::ofstream out(filename);
     if (!out.is_open()) {
         throw std::runtime_error("Failed to open output file: " + filename);
     }
 
-    out << "asn,prefix,as_path\n";
+    std::string buffer;
+    buffer.reserve(OUTPUT_BUFFER_LIMIT);
+    buffer += "asn,prefix,as_path\n";
 
-    std::vector<std::tuple<int, std::string, std::deque<int>>> rows;
+    std::vector<int> asns;
+    asns.reserve(graph.nodes.size());
     for (const auto& [asn, node] : graph.nodes) {
-        for (const auto& [prefix, ann] : node->policy->getLocalRib()) {
-            rows.emplace_back(asn, prefix, ann.as_path);
+        (void)node;
+        asns.push_back(asn);
+    }
+
+    std::sort(asns.begin(), asns.end());
+
+    for (int asn : asns) {
+        const auto nodeIt = graph.nodes.find(asn);
+        if (nodeIt == graph.nodes.end()) {
+            continue;
+        }
+
+        const LocalRib& rib = nodeIt->second->policy->getLocalRib();
+        std::vector<const LocalRib::value_type*> rows;
+        rows.reserve(rib.size());
+        for (const auto& entry : rib) {
+            rows.push_back(&entry);
+        }
+
+        std::sort(rows.begin(), rows.end(), [](const auto* left, const auto* right) {
+            return left->first < right->first;
+        });
+
+        for (const auto* row : rows) {
+            appendInt(buffer, asn);
+            buffer += ",";
+            buffer += graph.getPrefix(row->first);
+            buffer += ",";
+            appendASPath(buffer, row->second.as_path);
+            buffer += "\n";
+
+            if (buffer.size() >= OUTPUT_BUFFER_LIMIT) {
+                flushBuffer(out, buffer);
+            }
         }
     }
 
-    std::sort(rows.begin(), rows.end(), [](const auto& left, const auto& right) {
-        if (std::get<0>(left) != std::get<0>(right)) {
-            return std::get<0>(left) < std::get<0>(right);
-        }
-        return std::get<1>(left) < std::get<1>(right);
-    });
-
-    for (const auto& [asn, prefix, path] : rows) {
-        out << asn << "," << prefix << "," << formatASPath(path) << "\n";
+    if (!buffer.empty()) {
+        flushBuffer(out, buffer);
     }
 }
 

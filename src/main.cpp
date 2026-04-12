@@ -1,5 +1,7 @@
 #include <iostream>
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <exception>
 #include "Graph.h"
 #include "DatasetLoader.h"
@@ -9,6 +11,20 @@ namespace {
 constexpr int EXIT_PARSE_ERROR = 1;
 constexpr int EXIT_HIERARCHY_CYCLE = 2;
 constexpr int EXIT_USAGE_ERROR = 3;
+
+bool timingEnabled() {
+    const char* value = std::getenv("SIMULATOR_TIMING");
+    return value != nullptr && std::string(value) == "1";
+}
+
+void printTiming(const char* label, std::chrono::steady_clock::duration duration) {
+    if (!timingEnabled()) {
+        return;
+    }
+
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
+    std::cerr << "[timing] " << label << ": " << milliseconds << " ms\n";
+}
 }
 
 void printGraphSummary(const Graph& graph) {
@@ -29,8 +45,10 @@ void printGraphSummary(const Graph& graph) {
 int main(int argc, char* argv[]) {
     Graph graph;
     std::string outputFile = "ribs.csv";
+    const auto totalStart = std::chrono::steady_clock::now();
 
     try {
+        const auto buildStart = std::chrono::steady_clock::now();
         if (argc < 2 || argc > 5) {
             throw std::runtime_error(
                 "Usage: ./simulator <dataset_dir> [output_csv]\n"
@@ -53,23 +71,36 @@ int main(int argc, char* argv[]) {
 
         const DatasetPaths paths = DatasetLoader::resolveInputs(inputArgs);
         graph = Simulator::buildGraph(paths);
+        printTiming("build_graph", std::chrono::steady_clock::now() - buildStart);
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << "\n";
         return (argc < 2 || argc > 5) ? EXIT_USAGE_ERROR : EXIT_PARSE_ERROR;
     }
 
+    const auto cycleStart = std::chrono::steady_clock::now();
     if (graph.hasCycle()) {
+        printTiming("cycle_check", std::chrono::steady_clock::now() - cycleStart);
         std::cerr << "Error: provider/customer cycle detected\n";
         return EXIT_HIERARCHY_CYCLE;
     }
+    printTiming("cycle_check", std::chrono::steady_clock::now() - cycleStart);
 
     std::cout << "Graph built successfully!\n\n";
 
     printGraphSummary(graph);
 
+    const auto flattenStart = std::chrono::steady_clock::now();
     auto ranks = graph.flattenGraph();
+    printTiming("flatten_graph", std::chrono::steady_clock::now() - flattenStart);
+
+    const auto propagateStart = std::chrono::steady_clock::now();
     graph.propagate(ranks);
+    printTiming("propagate", std::chrono::steady_clock::now() - propagateStart);
+
+    const auto dumpStart = std::chrono::steady_clock::now();
     Simulator::dumpCSV(graph, outputFile);
+    printTiming("dump_csv", std::chrono::steady_clock::now() - dumpStart);
+    printTiming("total", std::chrono::steady_clock::now() - totalStart);
 
     return 0;
 }

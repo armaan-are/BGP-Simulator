@@ -1,0 +1,38 @@
+2026-04-12
+
+1. Added a release build target in `Makefile`.
+Why: Speed work needs an optimized binary separate from the debug-friendly default build.
+
+2. Added optional timing instrumentation in `src/main.cpp`.
+Why: We need phase-level measurements for parse/build, cycle detection, rank flattening, propagation, and CSV dump before making larger performance refactors. The timing output is gated behind `SIMULATOR_TIMING=1` so normal grading output stays unchanged.
+
+3. Removed duplicated prefix storage from `Announcement` and moved path storage to append-friendly `std::vector<int>`.
+Why: Prefix strings were being copied into every queued and stored announcement even though the surrounding hash maps already keyed by prefix. Reversing the internal path direction lets the code append on receipt instead of prepend, which is cheaper and more cache-friendly.
+
+4. Added dirty-route tracking in `BGP` and changed propagation to export only prefixes that changed.
+Why: The previous propagation code scanned every route in an AS local RIB for each send phase. Tracking only prefixes whose best path changed avoids repeated full-map iteration during propagation while preserving routing semantics.
+
+5. Reworked CSV dumping to sort ASNs and prefixes without copying every AS path into a giant intermediate vector.
+Why: `dumpCSV` was spending significant time and memory duplic./ating all output rows before sorting. Sorting small key/reference lists per ASN keeps the same output order with much lower overhead.
+
+6. Added wall-clock timing output to `src/tests.cpp`.
+Why: The benchmark regressions are expensive enough that we need the test runner to report total elapsed time directly, which makes each optimization pass easier to compare.
+
+7. Interned prefixes globally inside `Graph` and changed the local RIB / received queue keys from strings to integer prefix IDs.
+Why: Prefix strings were still being hashed and compared throughout propagation. Using compact integer keys removes that repeated string work from the hot path while keeping CSV input and output unchanged.
+
+8. Changed graph ownership to `std::unique_ptr<AS>` with raw-pointer adjacency lists and raw-pointer rank traversal in `Graph`.
+Why: AS objects are graph-owned for the entire simulation, so propagation and ranking do not need `weak_ptr` lock traffic on every edge walk. Replacing relationship lists with stable raw pointers removes reference-management overhead from the hottest graph traversals while preserving object lifetime safety through graph ownership.
+
+9. Reworked CSV dumping in `src/Simulator.cpp` to batch output into a reusable string buffer using `std::to_chars`.
+Why: The large `many` dataset spends substantial time serializing routes. Building rows in a reusable buffer and flushing in chunks cuts per-field stream overhead and reduces temporary string churn, especially when writing millions of characters.
+
+10. Tightened a few hot-path implementation details without changing routing behavior.
+Why: `BGP::storeAnnouncement` now uses the iterator returned by `try_emplace` instead of paying an extra hash lookup after insertion, and the final propagation layout keeps the neighbor-first export order that benchmarks showed had better receive-queue locality on the large dataset.
+
+11. Verified performance against the benchmark datasets with `SIMULATOR_TIMING=1`.
+Why: The final release-binary timings I measured were:
+- `bench 2/prefix`: `385 ms` -> `230 ms`
+- `bench 2/subprefix`: `484 ms` -> `298 ms`
+- `bench 2/many`: `2362 ms` -> `1697 ms`
+All regression tests still passed after the optimization pass.

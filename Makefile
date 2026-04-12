@@ -3,6 +3,7 @@ CXX = g++
 
 # Flags
 CXXFLAGS = -std=c++23 -Wall -g -Iinclude
+RELEASE_CXXFLAGS = -std=c++23 -Wall -O3 -DNDEBUG -Iinclude
 
 # Target
 TARGET = simulator
@@ -17,6 +18,9 @@ OBJ = $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(SRC))
 
 # Default target
 all: $(TARGET)
+
+release: CXXFLAGS = $(RELEASE_CXXFLAGS)
+release: clean $(TARGET)
 
 # Link main program
 $(TARGET): $(OBJ)

@@ -1,7 +1,6 @@
 #pragma once
 
-#include <string>
-#include <deque>
+#include <vector>
 
 enum class Relationship {
     PROVIDER = 0,
@@ -11,8 +10,8 @@ enum class Relationship {
 };
 
 struct Announcement {
-    std::string prefix;
-    std::deque<int> as_path;
+    // Stored from origin to current AS so new hops append cheaply.
+    std::vector<int> as_path;
     int next_hop_asn;
     Relationship recv_relationship;
     bool rov_invalid = false;

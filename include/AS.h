@@ -8,9 +8,9 @@ class AS {
 public:
     int asn;
 
-    std::vector<std::weak_ptr<AS>> providers;
-    std::vector<std::weak_ptr<AS>> customers;
-    std::vector<std::weak_ptr<AS>> peers;
+    std::vector<AS*> providers;
+    std::vector<AS*> customers;
+    std::vector<AS*> peers;
 
     explicit AS(int asn);
     void enableROV();
