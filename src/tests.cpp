@@ -4,6 +4,7 @@
 #include <cstdio>
 #include "Graph.h"
 #include "Parser.h"
+#include "BGP.h"
 
 // =========================
 // Test 1: Basic Graph Build
@@ -135,6 +136,98 @@ void test_pipe_delimited_parser() {
     std::cout << "✅ test_pipe_delimited_parser passed\n";
 }
 
+void test_flatten_graph_ranks() {
+    Graph g;
+
+    g.addProviderCustomer(100, 200);
+    g.addProviderCustomer(100, 300);
+    g.addProviderCustomer(200, 400);
+    g.addProviderCustomer(300, 500);
+
+    auto ranks = g.flattenGraph();
+
+    assert(ranks.size() == 3);
+    assert(g.nodes[400]->rank == 0);
+    assert(g.nodes[500]->rank == 0);
+    assert(g.nodes[200]->rank == 1);
+    assert(g.nodes[300]->rank == 1);
+    assert(g.nodes[100]->rank == 2);
+
+    std::cout << "✅ test_flatten_graph_ranks passed\n";
+}
+
+void test_seed_graph_stores_origin_announcement() {
+    Graph g;
+
+    g.getOrCreateAS(1);
+    g.seedGraph(1, "1.2.0.0/16");
+
+    const auto& rib = g.nodes[1]->policy->getLocalRib();
+    assert(rib.count("1.2.0.0/16") == 1);
+
+    const Announcement& ann = rib.at("1.2.0.0/16");
+    assert(ann.next_hop_asn == 1);
+    assert(ann.recv_relationship == Relationship::ORIGIN);
+    assert(ann.as_path.size() == 1);
+    assert(ann.as_path.front() == 1);
+
+    std::cout << "✅ test_seed_graph_stores_origin_announcement passed\n";
+}
+
+void test_propagation_up_across_down() {
+    Graph g;
+
+    g.addProviderCustomer(10, 20);
+    g.addProviderCustomer(20, 30);
+    g.addProviderCustomer(10, 40);
+    g.addPeer(20, 50);
+    g.addProviderCustomer(50, 60);
+
+    auto ranks = g.flattenGraph();
+    g.seedGraph(30, "1.2.0.0/16");
+    g.propagate(ranks);
+
+    const auto& rib20 = g.nodes[20]->policy->getLocalRib();
+    const auto& rib10 = g.nodes[10]->policy->getLocalRib();
+    const auto& rib50 = g.nodes[50]->policy->getLocalRib();
+    const auto& rib60 = g.nodes[60]->policy->getLocalRib();
+    const auto& rib40 = g.nodes[40]->policy->getLocalRib();
+
+    assert(rib20.count("1.2.0.0/16") == 1);
+    assert(rib10.count("1.2.0.0/16") == 1);
+    assert(rib50.count("1.2.0.0/16") == 1);
+    assert(rib60.count("1.2.0.0/16") == 1);
+    assert(rib40.count("1.2.0.0/16") == 1);
+
+    const Announcement& ann20 = rib20.at("1.2.0.0/16");
+    const Announcement& ann10 = rib10.at("1.2.0.0/16");
+    const Announcement& ann50 = rib50.at("1.2.0.0/16");
+    const Announcement& ann60 = rib60.at("1.2.0.0/16");
+    const Announcement& ann40 = rib40.at("1.2.0.0/16");
+
+    assert(ann20.next_hop_asn == 30);
+    assert(ann20.recv_relationship == Relationship::CUSTOMER);
+    assert((ann20.as_path == std::deque<int>{20, 30}));
+
+    assert(ann10.next_hop_asn == 20);
+    assert(ann10.recv_relationship == Relationship::CUSTOMER);
+    assert((ann10.as_path == std::deque<int>{10, 20, 30}));
+
+    assert(ann50.next_hop_asn == 20);
+    assert(ann50.recv_relationship == Relationship::PEER);
+    assert((ann50.as_path == std::deque<int>{50, 20, 30}));
+
+    assert(ann60.next_hop_asn == 50);
+    assert(ann60.recv_relationship == Relationship::PROVIDER);
+    assert((ann60.as_path == std::deque<int>{60, 50, 20, 30}));
+
+    assert(ann40.next_hop_asn == 10);
+    assert(ann40.recv_relationship == Relationship::PROVIDER);
+    assert((ann40.as_path == std::deque<int>{40, 10, 20, 30}));
+
+    std::cout << "✅ test_propagation_up_across_down passed\n";
+}
+
 // =========================
 // MAIN TEST RUNNER
 // =========================
@@ -146,6 +239,9 @@ int main() {
     test_peer_symmetry();
     test_disconnected_graph();
     test_pipe_delimited_parser();
+    test_flatten_graph_ranks();
+    test_seed_graph_stores_origin_announcement();
+    test_propagation_up_across_down();
 
     std::cout << "\n🎉 All tests passed!\n";
     return 0;

@@ -40,7 +40,7 @@ print:
 # TEST BUILD
 # =========================
 
-TEST_OBJ = build/AS.o build/Graph.o build/parser.o build/tests.o
+TEST_OBJ = build/AS.o build/BGP.o build/Graph.o build/parser.o build/tests.o
 
 build/tests.o: src/tests.cpp
 	mkdir -p build

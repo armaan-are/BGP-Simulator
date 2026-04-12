@@ -41,6 +41,9 @@ int main() {
     std::cout << "Graph built successfully!\n\n";
 
     printGraphSummary(graph);
+    auto ranks = graph.flattenGraph();
+    graph.seedGraph(1, "1.2.0.0/16");
+    graph.propagate(ranks);
 
     return 0;
 }
