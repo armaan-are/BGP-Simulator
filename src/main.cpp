@@ -25,6 +25,11 @@ void printTiming(const char* label, std::chrono::steady_clock::duration duration
     const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
     std::cerr << "[timing] " << label << ": " << milliseconds << " ms\n";
 }
+
+void printElapsedTime(std::chrono::steady_clock::duration duration) {
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
+    std::cout << "Elapsed time: " << milliseconds << " ms\n";
+}
 }
 
 void printGraphSummary(const Graph& graph) {
@@ -93,14 +98,12 @@ int main(int argc, char* argv[]) {
     auto ranks = graph.flattenGraph();
     printTiming("flatten_graph", std::chrono::steady_clock::now() - flattenStart);
 
-    const auto propagateStart = std::chrono::steady_clock::now();
-    graph.propagate(ranks);
-    printTiming("propagate", std::chrono::steady_clock::now() - propagateStart);
-
-    const auto dumpStart = std::chrono::steady_clock::now();
-    Simulator::dumpCSV(graph, outputFile);
-    printTiming("dump_csv", std::chrono::steady_clock::now() - dumpStart);
-    printTiming("total", std::chrono::steady_clock::now() - totalStart);
+    const auto simulateDumpStart = std::chrono::steady_clock::now();
+    Simulator::runFast(graph, ranks, outputFile);
+    printTiming("simulate_dump_fast", std::chrono::steady_clock::now() - simulateDumpStart);
+    const auto totalDuration = std::chrono::steady_clock::now() - totalStart;
+    printTiming("total", totalDuration);
+    printElapsedTime(totalDuration);
 
     return 0;
 }

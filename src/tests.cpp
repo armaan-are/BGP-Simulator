@@ -16,7 +16,13 @@
 
 namespace {
 std::vector<int> pathFromCurrentToOrigin(const Announcement& ann) {
-    return std::vector<int>(ann.as_path.rbegin(), ann.as_path.rend());
+    return std::vector<int>(ann.as_path->path.rbegin(), ann.as_path->path.rend());
+}
+
+const Announcement& requireRoute(const Policy& policy, PrefixId prefixId) {
+    const Announcement* route = policy.getRoute(prefixId);
+    assert(route != nullptr);
+    return *route;
 }
 }
 
@@ -187,14 +193,12 @@ void test_seed_graph_stores_origin_announcement() {
     g.seedGraph(1, "1.2.0.0/16");
     const PrefixId prefixId = *g.findPrefixId("1.2.0.0/16");
 
-    const auto& rib = g.nodes[1]->policy->getLocalRib();
-    assert(rib.count(prefixId) == 1);
-
-    const Announcement& ann = rib.at(prefixId);
+    assert(g.nodes[1]->policy->hasRoute(prefixId));
+    const Announcement& ann = requireRoute(*g.nodes[1]->policy, prefixId);
     assert(ann.next_hop_asn == 1);
     assert(ann.recv_relationship == Relationship::ORIGIN);
-    assert(ann.as_path.size() == 1);
-    assert(ann.as_path.back() == 1);
+    assert(ann.as_path->path.size() == 1);
+    assert(ann.as_path->path.back() == 1);
 
     std::cout << "✅ test_seed_graph_stores_origin_announcement passed\n";
 }
@@ -213,23 +217,17 @@ void test_propagation_up_across_down() {
     g.propagate(ranks);
     const PrefixId prefixId = *g.findPrefixId("1.2.0.0/16");
 
-    const auto& rib20 = g.nodes[20]->policy->getLocalRib();
-    const auto& rib10 = g.nodes[10]->policy->getLocalRib();
-    const auto& rib50 = g.nodes[50]->policy->getLocalRib();
-    const auto& rib60 = g.nodes[60]->policy->getLocalRib();
-    const auto& rib40 = g.nodes[40]->policy->getLocalRib();
+    assert(g.nodes[20]->policy->hasRoute(prefixId));
+    assert(g.nodes[10]->policy->hasRoute(prefixId));
+    assert(g.nodes[50]->policy->hasRoute(prefixId));
+    assert(g.nodes[60]->policy->hasRoute(prefixId));
+    assert(g.nodes[40]->policy->hasRoute(prefixId));
 
-    assert(rib20.count(prefixId) == 1);
-    assert(rib10.count(prefixId) == 1);
-    assert(rib50.count(prefixId) == 1);
-    assert(rib60.count(prefixId) == 1);
-    assert(rib40.count(prefixId) == 1);
-
-    const Announcement& ann20 = rib20.at(prefixId);
-    const Announcement& ann10 = rib10.at(prefixId);
-    const Announcement& ann50 = rib50.at(prefixId);
-    const Announcement& ann60 = rib60.at(prefixId);
-    const Announcement& ann40 = rib40.at(prefixId);
+    const Announcement& ann20 = requireRoute(*g.nodes[20]->policy, prefixId);
+    const Announcement& ann10 = requireRoute(*g.nodes[10]->policy, prefixId);
+    const Announcement& ann50 = requireRoute(*g.nodes[50]->policy, prefixId);
+    const Announcement& ann60 = requireRoute(*g.nodes[60]->policy, prefixId);
+    const Announcement& ann40 = requireRoute(*g.nodes[40]->policy, prefixId);
 
     assert(ann20.next_hop_asn == 30);
     assert(ann20.recv_relationship == Relationship::CUSTOMER);
@@ -266,10 +264,10 @@ void test_peer_routes_do_not_propagate_to_other_peers_or_providers() {
     g.propagate(ranks);
     const PrefixId prefixId = *g.findPrefixId("2001:db8::/32");
 
-    assert(g.nodes[30]->policy->getLocalRib().count(prefixId) == 1);
-    assert(g.nodes[20]->policy->getLocalRib().count(prefixId) == 1);
-    assert(g.nodes[10]->policy->getLocalRib().count(prefixId) == 0);
-    assert(g.nodes[40]->policy->getLocalRib().count(prefixId) == 0);
+    assert(g.nodes[30]->policy->hasRoute(prefixId));
+    assert(g.nodes[20]->policy->hasRoute(prefixId));
+    assert(!g.nodes[10]->policy->hasRoute(prefixId));
+    assert(!g.nodes[40]->policy->hasRoute(prefixId));
 
     std::cout << "✅ test_peer_routes_do_not_propagate_to_other_peers_or_providers passed\n";
 }
@@ -278,7 +276,8 @@ void test_as_path_loop_is_rejected() {
     BGP bgp;
 
     Announcement ann;
-    ann.as_path = {10, 30, 20};
+    const std::vector<int> loopPath{10, 30, 20};
+    ann.as_path = makePathData(loopPath);
     ann.next_hop_asn = 20;
     ann.recv_relationship = Relationship::CUSTOMER;
 
@@ -286,7 +285,7 @@ void test_as_path_loop_is_rejected() {
     bgp.enqueueAnnouncement(prefixId, ann);
     bgp.processReceived(10);
 
-    assert(bgp.getLocalRib().count(prefixId) == 0);
+    assert(!bgp.hasRoute(prefixId));
 
     std::cout << "✅ test_as_path_loop_is_rejected passed\n";
 }
@@ -317,14 +316,16 @@ void test_rov_drops_invalid_announcements() {
     ROV rov;
 
     Announcement invalid;
-    invalid.as_path = {20};
+    const std::vector<int> invalidPath{20};
+    invalid.as_path = makePathData(invalidPath);
     invalid.next_hop_asn = 20;
     invalid.recv_relationship = Relationship::CUSTOMER;
     invalid.rov_invalid = true;
 
     Announcement valid = invalid;
     valid.next_hop_asn = 30;
-    valid.as_path = {30};
+    const std::vector<int> validPath{30};
+    valid.as_path = makePathData(validPath);
     valid.rov_invalid = false;
 
     const PrefixId prefixId = 2;
@@ -332,8 +333,8 @@ void test_rov_drops_invalid_announcements() {
     rov.enqueueAnnouncement(prefixId, valid);
     rov.processReceived(10);
 
-    assert(rov.getLocalRib().count(prefixId) == 1);
-    const Announcement& stored = rov.getLocalRib().at(prefixId);
+    assert(rov.hasRoute(prefixId));
+    const Announcement& stored = requireRoute(rov, prefixId);
     assert(stored.next_hop_asn == 30);
     assert((pathFromCurrentToOrigin(stored) == std::vector<int>{10, 30}));
 

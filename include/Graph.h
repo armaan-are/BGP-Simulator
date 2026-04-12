@@ -23,6 +23,8 @@ public:
     PrefixId getOrCreatePrefixId(const std::string& prefix);
     std::optional<PrefixId> findPrefixId(const std::string& prefix) const;
     const std::string& getPrefix(PrefixId prefixId) const;
+    std::size_t prefixCount() const;
+    void reservePolicyStorage();
 
 private:
     std::unordered_map<std::string, PrefixId> prefixToId;

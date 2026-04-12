@@ -1,28 +1,57 @@
 #include "Parser.h"
+#include <charconv>
 #include <fstream>
-#include <sstream>
 #include <stdexcept>
 
 namespace {
+bool parseIntToken(const char*& current, const char* end, int& value) {
+    while (current < end && (*current == ' ' || *current == '\t')) {
+        ++current;
+    }
+
+    const char* tokenStart = current;
+    while (current < end && *current != ' ' && *current != '\t' && *current != '|') {
+        ++current;
+    }
+
+    if (tokenStart == current) {
+        return false;
+    }
+
+    const auto [ptr, ec] = std::from_chars(tokenStart, current, value);
+    return ec == std::errc() && ptr == current;
+}
+
 bool parseRelationLine(const std::string& line, int& as1, int& as2, int& relationship) {
-    if (line.find('|') != std::string::npos) {
-        std::stringstream ss(line);
-        std::string token;
+    const char* current = line.data();
+    const char* end = current + line.size();
 
-        if (!std::getline(ss, token, '|')) return false;
-        as1 = std::stoi(token);
+    if (!parseIntToken(current, end, as1)) {
+        return false;
+    }
+    if (current >= end) {
+        return false;
+    }
 
-        if (!std::getline(ss, token, '|')) return false;
-        as2 = std::stoi(token);
-
-        if (!std::getline(ss, token, '|')) return false;
-        relationship = std::stoi(token);
-
+    if (*current == '|') {
+        ++current;
+        if (!parseIntToken(current, end, as2) || current >= end || *current != '|') {
+            return false;
+        }
+        ++current;
+        if (!parseIntToken(current, end, relationship)) {
+            return false;
+        }
         return true;
     }
 
-    std::stringstream ss(line);
-    return static_cast<bool>(ss >> as1 >> as2 >> relationship);
+    if (!parseIntToken(current, end, as2)) {
+        return false;
+    }
+    if (!parseIntToken(current, end, relationship)) {
+        return false;
+    }
+    return true;
 }
 }
 

@@ -1,6 +1,32 @@
 #include "BGP.h"
 
+#include <algorithm>
 #include <utility>
+
+namespace {
+void advanceEpoch(std::vector<std::uint32_t>& marks, std::uint32_t& epoch) {
+    ++epoch;
+    if (epoch == 0) {
+        std::fill(marks.begin(), marks.end(), 0);
+        epoch = 1;
+    }
+}
+}
+
+void BGP::ensurePrefixCapacity(PrefixId prefix) {
+    const std::size_t requiredSize = static_cast<std::size_t>(prefix) + 1;
+    if (requiredSize <= localRib.size()) {
+        return;
+    }
+
+    localRib.resize(requiredSize);
+    receivedQueue.resize(requiredSize);
+    localRibPresent.resize(requiredSize, 0);
+    receivedQueueActive.resize(requiredSize, 0);
+    phaseDirtyMarks.resize(requiredSize, 0);
+    peerExportMarks.resize(requiredSize, 0);
+    customerExportMarks.resize(requiredSize, 0);
+}
 
 bool BGP::shouldAccept(const Announcement& announcement) const {
     (void)announcement;
@@ -11,31 +37,48 @@ bool BGP::isBetter(const Announcement& incoming, const Announcement& stored) con
     if (incoming.recv_relationship != stored.recv_relationship) {
         return incoming.recv_relationship > stored.recv_relationship;
     }
-    if (incoming.as_path.size() != stored.as_path.size()) {
-        return incoming.as_path.size() < stored.as_path.size();
+    if (incoming.as_path->path.size() != stored.as_path->path.size()) {
+        return incoming.as_path->path.size() < stored.as_path->path.size();
     }
     return incoming.next_hop_asn < stored.next_hop_asn;
 }
 
 void BGP::markRouteAvailableForExport(PrefixId prefix, const Announcement& announcement) {
-    phaseDirtyPrefixes.push_back(prefix);
-    customerExportPrefixes.push_back(prefix);
+    const std::size_t index = static_cast<std::size_t>(prefix);
+
+    if (phaseDirtyMarks[index] != phaseDirtyEpoch) {
+        phaseDirtyMarks[index] = phaseDirtyEpoch;
+        phaseDirtyPrefixes.push_back(prefix);
+    }
+    if (customerExportMarks[index] != customerExportEpoch) {
+        customerExportMarks[index] = customerExportEpoch;
+        customerExportPrefixes.push_back(prefix);
+    }
     if (announcement.recv_relationship == Relationship::CUSTOMER
         || announcement.recv_relationship == Relationship::ORIGIN) {
-        peerExportPrefixes.push_back(prefix);
+        if (peerExportMarks[index] != peerExportEpoch) {
+            peerExportMarks[index] = peerExportEpoch;
+            peerExportPrefixes.push_back(prefix);
+        }
     }
 }
 
 bool BGP::storeAnnouncement(PrefixId prefix, Announcement announcement) {
-    auto [it, inserted] = localRib.try_emplace(prefix, std::move(announcement));
-    if (inserted) {
-        markRouteAvailableForExport(prefix, it->second);
+    ensurePrefixCapacity(prefix);
+    const std::size_t index = static_cast<std::size_t>(prefix);
+    std::optional<Announcement>& slot = localRib[index];
+
+    if (!slot.has_value()) {
+        slot = std::move(announcement);
+        localRibPresent[index] = 1;
+        activeLocalPrefixes.push_back(prefix);
+        markRouteAvailableForExport(prefix, *slot);
         return true;
     }
 
-    if (isBetter(announcement, it->second)) {
-        it->second = std::move(announcement);
-        markRouteAvailableForExport(prefix, it->second);
+    if (isBetter(announcement, *slot)) {
+        slot = std::move(announcement);
+        markRouteAvailableForExport(prefix, *slot);
         return true;
     }
 
@@ -43,15 +86,29 @@ bool BGP::storeAnnouncement(PrefixId prefix, Announcement announcement) {
 }
 
 void BGP::enqueueAnnouncement(PrefixId prefix, Announcement announcement) {
-    receivedQueue[prefix].push_back(std::move(announcement));
+    ensurePrefixCapacity(prefix);
+    const std::size_t index = static_cast<std::size_t>(prefix);
+    if (receivedQueueActive[index] == 0) {
+        receivedQueueActive[index] = 1;
+        activeReceivedPrefixes.push_back(prefix);
+    }
+    receivedQueue[index].push_back(std::move(announcement));
 }
 
-const LocalRib& BGP::getLocalRib() const {
-    return localRib;
+bool BGP::hasRoute(PrefixId prefix) const {
+    const std::size_t index = static_cast<std::size_t>(prefix);
+    return index < localRibPresent.size() && localRibPresent[index] != 0;
 }
 
-LocalRib& BGP::getLocalRib() {
-    return localRib;
+const Announcement* BGP::getRoute(PrefixId prefix) const {
+    if (!hasRoute(prefix)) {
+        return nullptr;
+    }
+    return &(*localRib[static_cast<std::size_t>(prefix)]);
+}
+
+const std::vector<PrefixId>& BGP::getActiveLocalPrefixes() const {
+    return activeLocalPrefixes;
 }
 
 const std::vector<PrefixId>& BGP::getPhaseDirtyPrefixes() const {
@@ -68,28 +125,46 @@ const std::vector<PrefixId>& BGP::getCustomerExportPrefixes() const {
 
 void BGP::clearPhaseDirtyPrefixes() {
     phaseDirtyPrefixes.clear();
+    advanceEpoch(phaseDirtyMarks, phaseDirtyEpoch);
 }
 
 void BGP::clearPeerExportPrefixes() {
     peerExportPrefixes.clear();
+    advanceEpoch(peerExportMarks, peerExportEpoch);
 }
 
 void BGP::clearCustomerExportPrefixes() {
     customerExportPrefixes.clear();
+    advanceEpoch(customerExportMarks, customerExportEpoch);
+}
+
+void BGP::reserveForPrefixes(std::size_t prefixCount) {
+    localRib.reserve(prefixCount);
+    receivedQueue.reserve(prefixCount);
+    localRibPresent.reserve(prefixCount);
+    receivedQueueActive.reserve(prefixCount);
+    activeLocalPrefixes.reserve(prefixCount);
+    activeReceivedPrefixes.reserve(prefixCount);
+    phaseDirtyPrefixes.reserve(prefixCount);
+    peerExportPrefixes.reserve(prefixCount);
+    customerExportPrefixes.reserve(prefixCount);
+    phaseDirtyMarks.reserve(prefixCount);
+    peerExportMarks.reserve(prefixCount);
+    customerExportMarks.reserve(prefixCount);
 }
 
 void BGP::processReceived(int localAsn) {
-    for (auto& [prefix, announcements] : receivedQueue) {
-        bool foundCandidate = false;
-        Announcement bestCandidate;
+    for (const PrefixId prefix : activeReceivedPrefixes) {
+        std::vector<Announcement>& announcements = receivedQueue[static_cast<std::size_t>(prefix)];
+        const Announcement* bestCandidate = nullptr;
 
-        for (Announcement& ann : announcements) {
+        for (const Announcement& ann : announcements) {
             if (!shouldAccept(ann)) {
                 continue;
             }
 
             bool pathContainsLocalAsn = false;
-            for (int asn : ann.as_path) {
+            for (int asn : ann.as_path->path) {
                 if (asn == localAsn) {
                     pathContainsLocalAsn = true;
                     break;
@@ -99,18 +174,21 @@ void BGP::processReceived(int localAsn) {
                 continue;
             }
 
-            Announcement candidate = std::move(ann);
-            candidate.as_path.push_back(localAsn);
-
-            if (!foundCandidate || isBetter(candidate, bestCandidate)) {
-                bestCandidate = std::move(candidate);
-                foundCandidate = true;
+            if (bestCandidate == nullptr || isBetter(ann, *bestCandidate)) {
+                bestCandidate = &ann;
             }
         }
 
-        if (foundCandidate) {
-            storeAnnouncement(prefix, std::move(bestCandidate));
+        if (bestCandidate != nullptr) {
+            Announcement selected = *bestCandidate;
+            std::vector<int> extendedPath = bestCandidate->as_path->path;
+            extendedPath.push_back(localAsn);
+            selected.as_path = makePathData(std::move(extendedPath));
+            storeAnnouncement(prefix, std::move(selected));
         }
+
+        announcements.clear();
+        receivedQueueActive[static_cast<std::size_t>(prefix)] = 0;
     }
-    receivedQueue.clear();
+    activeReceivedPrefixes.clear();
 }

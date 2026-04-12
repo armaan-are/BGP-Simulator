@@ -1,7 +1,60 @@
 #include "Graph.h"
 #include <algorithm>
 #include <queue>
+#include <thread>
 #include <vector>
+
+namespace {
+constexpr std::size_t PARALLEL_MIN_WORK_ITEMS = 512;
+constexpr unsigned int MAX_WORKERS = 2;
+
+template <typename NodePtrCollection, typename Func>
+void parallelForNodes(const NodePtrCollection& nodes, Func&& func) {
+    const std::size_t count = nodes.size();
+    if (count < PARALLEL_MIN_WORK_ITEMS) {
+        for (AS* node : nodes) {
+            func(node);
+        }
+        return;
+    }
+
+    const unsigned int workerCount = std::min<unsigned int>(MAX_WORKERS, std::thread::hardware_concurrency() == 0
+        ? 1
+        : std::thread::hardware_concurrency());
+    if (workerCount < 2) {
+        for (AS* node : nodes) {
+            func(node);
+        }
+        return;
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount - 1);
+
+    const std::size_t chunkSize = (count + workerCount - 1) / workerCount;
+    for (unsigned int worker = 1; worker < workerCount; ++worker) {
+        const std::size_t begin = worker * chunkSize;
+        if (begin >= count) {
+            break;
+        }
+        const std::size_t end = std::min(count, begin + chunkSize);
+        workers.emplace_back([&, begin, end]() {
+            for (std::size_t i = begin; i < end; ++i) {
+                func(nodes[i]);
+            }
+        });
+    }
+
+    const std::size_t mainEnd = std::min(count, chunkSize);
+    for (std::size_t i = 0; i < mainEnd; ++i) {
+        func(nodes[i]);
+    }
+
+    for (auto& worker : workers) {
+        worker.join();
+    }
+}
+}
 
 AS* Graph::getOrCreateAS(int asn) {
     auto [it, inserted] = nodes.try_emplace(asn, nullptr);
@@ -44,24 +97,21 @@ void exportSelectedAnnouncements(
     Relationship relationshipSeenByNeighbor,
     bool (*shouldExport)(const Announcement&)
 ) {
-    const LocalRib& localRib = source->policy->getLocalRib();
     if (prefixes.empty() || neighbors.empty()) {
         return;
     }
 
     for (AS* neighbor : neighbors) {
         for (const PrefixId prefix : prefixes) {
-            auto localRibIt = localRib.find(prefix);
-            if (localRibIt == localRib.end()) {
+            const Announcement* announcement = source->policy->getRoute(prefix);
+            if (announcement == nullptr) {
+                continue;
+            }
+            if (!shouldExport(*announcement)) {
                 continue;
             }
 
-            const Announcement& announcement = localRibIt->second;
-            if (!shouldExport(announcement)) {
-                continue;
-            }
-
-            Announcement forwarded = announcement;
+            Announcement forwarded = *announcement;
             forwarded.next_hop_asn = source->asn;
             forwarded.recv_relationship = relationshipSeenByNeighbor;
             neighbor->policy->enqueueAnnouncement(prefix, std::move(forwarded));
@@ -92,6 +142,18 @@ std::optional<PrefixId> Graph::findPrefixId(const std::string& prefix) const {
 
 const std::string& Graph::getPrefix(PrefixId prefixId) const {
     return idToPrefix.at(static_cast<std::size_t>(prefixId));
+}
+
+std::size_t Graph::prefixCount() const {
+    return idToPrefix.size();
+}
+
+void Graph::reservePolicyStorage() {
+    const std::size_t prefixes = prefixCount();
+    for (const auto& [asn, node] : nodes) {
+        (void)asn;
+        node->policy->reserveForPrefixes(prefixes);
+    }
 }
 
 bool Graph::hasCycle() {
@@ -171,7 +233,7 @@ void Graph::seedGraph(int asn, const std::string& prefix, bool rovInvalid) {
     const PrefixId prefixId = getOrCreatePrefixId(prefix);
 
     Announcement ann;
-    ann.as_path = {asn};
+    ann.as_path = makePathData({asn});
     ann.next_hop_asn = asn;
     ann.recv_relationship = Relationship::ORIGIN;
     ann.rov_invalid = rovInvalid;
@@ -180,10 +242,17 @@ void Graph::seedGraph(int asn, const std::string& prefix, bool rovInvalid) {
 }
 
 void Graph::propagate(const std::vector<std::vector<AS*>>& ranks) {
+    std::vector<AS*> allNodes;
+    allNodes.reserve(nodes.size());
+    for (const auto& [asn, node] : nodes) {
+        (void)asn;
+        allNodes.push_back(node.get());
+    }
+
     for (const auto& rank : ranks) {
-        for (AS* node : rank) {
+        parallelForNodes(rank, [](AS* node) {
             node->policy->processReceived(node->asn);
-        }
+        });
 
         for (AS* node : rank) {
             exportSelectedAnnouncements(
@@ -209,15 +278,14 @@ void Graph::propagate(const std::vector<std::vector<AS*>>& ranks) {
         node->policy->clearPeerExportPrefixes();
     }
 
-    for (const auto& [asn, node] : nodes) {
-        (void)asn;
+    parallelForNodes(allNodes, [](AS* node) {
         node->policy->processReceived(node->asn);
-    }
+    });
 
     for (auto rankIt = ranks.rbegin(); rankIt != ranks.rend(); ++rankIt) {
-        for (AS* node : *rankIt) {
+        parallelForNodes(*rankIt, [](AS* node) {
             node->policy->processReceived(node->asn);
-        }
+        });
 
         for (AS* node : *rankIt) {
             exportSelectedAnnouncements(

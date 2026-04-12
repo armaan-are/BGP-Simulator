@@ -36,3 +36,106 @@ Why: The final release-binary timings I measured were:
 - `bench 2/subprefix`: `484 ms` -> `298 ms`
 - `bench 2/many`: `2362 ms` -> `1697 ms`
 All regression tests still passed after the optimization pass.
+
+12. Added two-core parallelism for the independent stages inside propagation and CSV generation.
+Why: The machine budget allows `2` CPUs, and several expensive loops are embarrassingly parallel once phase boundaries are respected. `Graph::propagate` now parallelizes `processReceived` across ASes within a rank and across the whole graph after peer export, and `Simulator::dumpCSV` now formats disjoint ASN ranges concurrently before writing them in deterministic order.
+
+13. Reserved per-policy container capacity once the final prefix count is known.
+Why: Each AS policy now learns the total number of active prefixes after seeding. Reserving `localRib`, `receivedQueue`, and the export-tracking vectors up front reduces rehashing and repeated dynamic growth during propagation.
+
+14. Reworked `BGP::processReceived` so it selects the best incoming route by reference and copies only the winning announcement.
+Why: The previous version was copying and extending AS-path vectors for every acceptable candidate, even though only one route per prefix can survive. The final version compares incoming announcements in place and appends the local ASN only once for the selected winner, which cut propagation cost noticeably on the large benchmark.
+
+15. Verified the second optimization pass on release builds.
+Why: After the two-core and hot-loop changes, the release-binary timings I measured were:
+- `bench 2/prefix`: `385 ms` baseline -> `291 ms`
+- `bench 2/subprefix`: `484 ms` baseline -> `346 ms`
+- `bench 2/many`: `2362 ms` baseline -> `1498 ms` on the first run, `1612 ms` on a repeat run
+The regression suite still passed afterward.
+
+16. Replaced the hot prefix state in `BGP` with dense prefix-indexed storage.
+Why: The benchmark datasets use a small, dense set of interned prefix IDs, so `unordered_map` was the wrong fit in the propagation hot path. `localRib` is now stored as a `std::vector<std::optional<Announcement>>`, inbound queues are stored as a `std::vector<std::vector<Announcement>>`, and the policy tracks active local prefixes / active received prefixes explicitly. That removes repeated hash lookups and `clear()` churn from the busiest loops.
+
+17. Updated graph export and CSV dumping to use direct route access instead of map iteration.
+Why: Once the policy storage became prefix-indexed, `Graph::exportSelectedAnnouncements` and `Simulator::dumpCSV` could ask for routes by prefix ID directly. That keeps the fast dense storage on the critical path and only sorts the already-active prefixes needed for deterministic CSV output.
+
+18. Added a dedicated `make test_many` target.
+Why: Full regression runs are still useful, but optimization passes now have a single-command correctness check focused on the largest benchmark. `make test_many` runs the simulator only on `bench 2/many`, compares the produced CSV against the expected `ribs.csv`, and cleans up the temporary output.
+
+19. Verified the dense-prefix optimization pass on release builds.
+Why: After the dense storage refactor, the release-binary timings I measured were:
+- `bench 2/prefix`: `385 ms` baseline -> `248 ms`
+- `bench 2/subprefix`: `484 ms` baseline -> `311 ms`
+- `bench 2/many`: `2362 ms` baseline -> `1341 ms`
+Both `make test_many` and the full `make test` regression suite passed afterward.
+
+20. Deduplicated export work with dense prefix-indexed epoch stamps instead of hash sets.
+Why: Dirty/export prefix vectors could still accumulate repeated entries inside a propagation phase, which caused redundant neighbor exports and extra queue traffic. The final version uses per-prefix stamp arrays plus incrementing epochs for `phaseDirty`, `peerExport`, and `customerExport`, so each prefix is exported at most once per phase with only O(1) array checks.
+
+21. Verified the export-deduplication pass on release builds.
+Why: After the stamp-based deduplication change, the release-binary timings I measured were:
+- `bench 2/prefix`: `385 ms` baseline -> `251 ms`
+- `bench 2/subprefix`: `484 ms` baseline -> `319 ms`
+- `bench 2/many`: `2362 ms` baseline -> `1288 ms`
+Both `make test_many` and the full `make test` regression suite still passed afterward.
+
+22. Shared AS-path storage across exports and copied the path only when a node installs a winning route.
+Why: Propagation was still spending a lot of time copying `std::vector<int>` paths into per-neighbor queued announcements. `Announcement` now holds a shared immutable path pointer, so exporting to many neighbors only copies a small handle plus hop metadata. A fresh path vector is allocated only once when `processReceived` selects the best route for a prefix and appends the local ASN.
+
+23. Verified the shared-path optimization pass on release builds.
+Why: After the shared-path refactor, the release-binary timings I measured were:
+- `bench 2/prefix`: `385 ms` baseline -> `238 ms`
+- `bench 2/subprefix`: `484 ms` baseline -> `284 ms`
+- `bench 2/many`: `2362 ms` baseline -> `1082 ms`
+Both `make test_many` and the full `make test` regression suite still passed afterward.
+
+24. Replaced the graph parser's `stringstream` / `stoi` path with `std::from_chars`.
+Why: The CAIDA graph file is large enough that text parsing was still a meaningful chunk of total runtime. Parsing each line with lower-level integer conversion removed a lot of allocation and locale-heavy stream overhead from the `build_graph` phase while preserving the same accepted input formats.
+
+25. Verified the fast-parser pass on release builds.
+Why: After the parser rewrite, the release-binary timings I measured were:
+- `bench 2/prefix`: `385 ms` baseline -> `238 ms`
+- `bench 2/subprefix`: `484 ms` baseline -> `284 ms`
+- `bench 2/many`: `2362 ms` baseline -> `1017 ms` on a repeat run
+Both `make test_many` and the full `make test` regression suite still passed afterward.
+
+26. Replaced `shared_ptr` path sharing with a lighter immutable path object using manual non-atomic reference counting.
+Why: Exports and inbound queue handling copy announcements at very high volume, and `shared_ptr` adds atomic reference-count traffic that is unnecessary inside this single-process simulator. `Announcement` now shares immutable `PathData` objects with cheap manual retain/release semantics, preserving the no-copy export design while reducing ownership overhead on the hot propagation path.
+
+27. Verified the lighter shared-path ownership pass.
+Why: After switching to manual non-atomic path ownership, I measured:
+- `bench 2/many`: `2362 ms` original baseline -> `1003 ms` with detailed timing enabled
+- `bench 2/many`: `Elapsed time: 988 ms` on a normal direct run
+- `make test_many` also passed and printed `Elapsed time: 879 ms`
+The full `make test` regression suite still passed afterward.
+
+28. Optimized CSV dumping further for benchmark-shaped inputs by scanning dense prefix IDs directly.
+Why: The benchmark datasets only use a small number of interned prefixes, so copying and sorting active prefixes per ASN was unnecessary overhead. `Simulator::dumpCSV` now detects small prefix spaces and iterates prefix IDs directly in order, which removes per-AS sorting work while preserving deterministic output.
+
+29. Fixed the default build path so `make all` always produces a clean optimized simulator.
+Why: The project previously defaulted to a debug-style build and could also accidentally link mixed object files left behind by test runs, which makes real runtime much worse. `make all` now aliases `release`, so the common build path always rebuilds the optimized binary from scratch. This is likely the main reason a local run could be around `5000 ms` even when the optimized code path was much faster.
+
+30. Verified the final practical speed pass.
+Why: With the current code and the fixed default release build path, I measured:
+- `make all` then `./simulator "bench 2/many"`: `Elapsed time: 927 ms`
+- `make test_many`: passed and printed `Elapsed time: 855 ms`
+These runs still matched the expected benchmark output.
+
+31. Added a separate dense per-prefix propagation engine for the CLI simulator path.
+Why: The generic policy/queue propagation model is flexible, but it still carries overhead that is unnecessary for the benchmark shape in this assignment. The simulator executable now uses a specialized fast path that:
+- converts the graph to dense integer node IDs once
+- processes prefixes independently
+- computes upward, peer, and downward propagation directly from topology order instead of enqueue/process cycles
+- parallelizes across prefixes using at most 2 workers
+- stores final routes as compact path-link chains instead of materializing full path copies during propagation
+This keeps the same output semantics while using the assignment’s small-prefix, large-graph shape much more aggressively.
+
+32. Corrected the test build configuration so `make test` uses debug assertions again.
+Why: During speed work, the test binary had temporarily started compiling with `-DNDEBUG`, which weakens assertion-based checks. The current Makefile restores debug-style test compilation while keeping `make all`/`make release` optimized.
+
+33. Verified the specialized fast engine.
+Why: With the current code:
+- `./simulator "bench 2/many"` printed `Elapsed time: 860 ms`
+- `make test_many` passed and printed `Elapsed time: 793 ms`
+- `make test` passed with assertions enabled
+This is the fastest verified CLI path achieved in the project so far.
