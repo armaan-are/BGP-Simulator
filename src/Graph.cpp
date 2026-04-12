@@ -66,3 +66,55 @@ bool Graph::hasCycle() {
 
     return visitedCount != nodes.size();
 }
+
+std::vector<std::vector<std::shared_ptr<AS>>> Graph::flattenGraph() {
+    // assign rank 0 to all ASes with no customers
+    std::queue<std::shared_ptr<AS>> q;
+    for (auto& [asn, node] : nodes) {
+        if (node->customers.empty()) {
+            node->rank = 0;
+            q.push(node);
+        }
+    }
+
+    int maxRank = 0;
+
+    // BFS upward through providers
+    while (!q.empty()) {
+        auto node = q.front();
+        q.pop();
+
+        for (auto& weakProvider : node->providers) {
+            auto provider = weakProvider.lock();
+            if (!provider) continue;
+
+            // only update if our rank + 1 is higher
+            if (node->rank + 1 > provider->rank) {
+                provider->rank = node->rank + 1;
+                maxRank = std::max(maxRank, provider->rank);
+                q.push(provider);
+            }
+        }
+    }
+
+    // bucket ASes into their ranks
+    std::vector<std::vector<std::shared_ptr<AS>>> ranks(maxRank + 1);
+    for (auto& [asn, node] : nodes) {
+        ranks[node->rank].push_back(node);
+    }
+
+    return ranks;
+}
+
+void Graph::seedGraph(int asn, const std::string& prefix) {
+    auto node = getOrCreateAS(asn);
+    
+    Announcement ann;
+    ann.prefix = prefix;
+    ann.as_path = {asn};
+    ann.next_hop_asn = asn;
+    ann.recv_relationship = Relationship::ORIGIN;
+    ann.rov_invalid = false;
+
+    node->policy->localRib[prefix] = ann;
+}
