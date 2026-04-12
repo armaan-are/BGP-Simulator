@@ -1,10 +1,15 @@
 #include "BGP.h"
 
 bool BGP::isBetter(const Announcement& incoming, const Announcement& stored) const {
-    if (incoming.recv_relationship != stored.recv_relationship)
+    if (incoming.rov_invalid != stored.rov_invalid) {
+        return !incoming.rov_invalid;
+    }
+    if (incoming.recv_relationship != stored.recv_relationship) {
         return incoming.recv_relationship > stored.recv_relationship;
-    if (incoming.as_path.size() != stored.as_path.size())
+    }
+    if (incoming.as_path.size() != stored.as_path.size()) {
         return incoming.as_path.size() < stored.as_path.size();
+    }
     return incoming.next_hop_asn < stored.next_hop_asn;
 }
 
@@ -28,8 +33,19 @@ LocalRib& BGP::getLocalRib() {
 }
 
 void BGP::processReceived(int localAsn) {
-    for (auto& [prefix, announcements] : receivedQueue) {
-        for (auto& ann : announcements) {
+    for (const auto& [prefix, announcements] : receivedQueue) {
+        for (const Announcement& ann : announcements) {
+            bool pathContainsLocalAsn = false;
+            for (int asn : ann.as_path) {
+                if (asn == localAsn) {
+                    pathContainsLocalAsn = true;
+                    break;
+                }
+            }
+            if (pathContainsLocalAsn) {
+                continue;
+            }
+
             Announcement stored = ann;
             stored.prefix = prefix;
             stored.as_path.push_front(localAsn);

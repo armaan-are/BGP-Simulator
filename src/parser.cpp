@@ -52,6 +52,10 @@ void Parser::parseFile(const std::string& filename, Graph& graph) {
             graph.addProviderCustomer(as1, as2);
         } else if (relationship == 0) {
             graph.addPeer(as1, as2);
+        } else {
+            throw std::runtime_error(
+                "Unsupported relationship value in " + filename + " at line " + std::to_string(lineNumber)
+            );
         }
     }
 }

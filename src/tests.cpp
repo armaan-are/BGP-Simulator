@@ -2,6 +2,8 @@
 #include <cassert>
 #include <fstream>
 #include <cstdio>
+#include <deque>
+#include <stdexcept>
 #include "Graph.h"
 #include "Parser.h"
 #include "BGP.h"
@@ -67,14 +69,24 @@ void test_no_cycle() {
 // Test 4: Parser Works
 // =========================
 void test_parser() {
+    const char* filename = "as-relations.txt";
+    {
+        std::ofstream out(filename);
+        out << "1 2 -1\n";
+        out << "1 3 -1\n";
+        out << "3 4 0\n";
+    }
+
     Graph g;
 
-    Parser::parseFile("as-relations.txt", g);
+    Parser::parseFile(filename, g);
 
     assert(!g.nodes.empty());
     assert(g.nodes.size() == 4);
     assert(g.nodes[1]->customers.size() == 2);
     assert(g.nodes[3]->peers.size() == 1);
+
+    std::remove(filename);
 
     std::cout << "✅ test_parser passed\n";
 }
@@ -228,6 +240,64 @@ void test_propagation_up_across_down() {
     std::cout << "✅ test_propagation_up_across_down passed\n";
 }
 
+void test_peer_routes_do_not_propagate_to_other_peers_or_providers() {
+    Graph g;
+
+    g.addProviderCustomer(10, 20);
+    g.addPeer(20, 30);
+    g.addPeer(20, 40);
+
+    auto ranks = g.flattenGraph();
+    g.seedGraph(30, "2001:db8::/32");
+    g.propagate(ranks);
+
+    assert(g.nodes[30]->policy->getLocalRib().count("2001:db8::/32") == 1);
+    assert(g.nodes[20]->policy->getLocalRib().count("2001:db8::/32") == 1);
+    assert(g.nodes[10]->policy->getLocalRib().count("2001:db8::/32") == 0);
+    assert(g.nodes[40]->policy->getLocalRib().count("2001:db8::/32") == 0);
+
+    std::cout << "✅ test_peer_routes_do_not_propagate_to_other_peers_or_providers passed\n";
+}
+
+void test_as_path_loop_is_rejected() {
+    BGP bgp;
+
+    Announcement ann;
+    ann.prefix = "1.1.1.0/24";
+    ann.as_path = {20, 30, 10};
+    ann.next_hop_asn = 20;
+    ann.recv_relationship = Relationship::CUSTOMER;
+
+    bgp.enqueueAnnouncement(ann);
+    bgp.processReceived(10);
+
+    assert(bgp.getLocalRib().count("1.1.1.0/24") == 0);
+
+    std::cout << "✅ test_as_path_loop_is_rejected passed\n";
+}
+
+void test_parser_rejects_unsupported_relationship() {
+    const char* filename = "bad-relations.txt";
+    {
+        std::ofstream out(filename);
+        out << "1|2|1|bgp\n";
+    }
+
+    Graph g;
+    bool threw = false;
+
+    try {
+        Parser::parseFile(filename, g);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+
+    std::remove(filename);
+    assert(threw);
+
+    std::cout << "✅ test_parser_rejects_unsupported_relationship passed\n";
+}
+
 // =========================
 // MAIN TEST RUNNER
 // =========================
@@ -242,6 +312,9 @@ int main() {
     test_flatten_graph_ranks();
     test_seed_graph_stores_origin_announcement();
     test_propagation_up_across_down();
+    test_peer_routes_do_not_propagate_to_other_peers_or_providers();
+    test_as_path_loop_is_rejected();
+    test_parser_rejects_unsupported_relationship();
 
     std::cout << "\n🎉 All tests passed!\n";
     return 0;
