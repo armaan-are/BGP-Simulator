@@ -1,7 +1,7 @@
 #include "Graph.h"
 #include <vector>
-#include <queue>
-#include <algorithm>
+#include "Policy.h"
+#include "BGP.h"
 
 std::shared_ptr<AS> Graph::getOrCreateAS(int asn) {
     auto [it, inserted] = nodes.try_emplace(asn, nullptr);
@@ -26,6 +26,8 @@ void Graph::addPeer(int as1, int as2) {
     a->peers.push_back(b);
     b->peers.push_back(a);
 }
+
+#include <queue>
 
 bool Graph::hasCycle() {
     std::unordered_map<int, std::size_t> indegree;
@@ -69,15 +71,9 @@ bool Graph::hasCycle() {
 }
 
 std::vector<std::vector<std::shared_ptr<AS>>> Graph::flattenGraph() {
-    for (auto& [asn, node] : nodes) {
-        (void)asn;
-        node->rank = -1;
-    }
-
     // assign rank 0 to all ASes with no customers
     std::queue<std::shared_ptr<AS>> q;
     for (auto& [asn, node] : nodes) {
-        (void)asn;
         if (node->customers.empty()) {
             node->rank = 0;
             q.push(node);
@@ -107,10 +103,7 @@ std::vector<std::vector<std::shared_ptr<AS>>> Graph::flattenGraph() {
     // bucket ASes into their ranks
     std::vector<std::vector<std::shared_ptr<AS>>> ranks(maxRank + 1);
     for (auto& [asn, node] : nodes) {
-        (void)asn;
-        if (node->rank >= 0) {
-            ranks[node->rank].push_back(node);
-        }
+        ranks[node->rank].push_back(node);
     }
 
     return ranks;
@@ -126,99 +119,74 @@ void Graph::seedGraph(int asn, const std::string& prefix) {
     ann.recv_relationship = Relationship::ORIGIN;
     ann.rov_invalid = false;
 
-    node->policy->storeAnnouncement(ann);
+    node->policy->localRib[prefix] = ann;
 }
 
+// helper to build a modified announcement when sending
 static Announcement makeForwarded(const Announcement& ann, int senderAsn, Relationship rel) {
     Announcement forwarded = ann;
+    forwarded.as_path.push_front(senderAsn);
     forwarded.next_hop_asn = senderAsn;
     forwarded.recv_relationship = rel;
     return forwarded;
 }
-
-static void sendToProviders(const std::shared_ptr<AS>& node) {
-    for (const auto& weakProvider : node->providers) {
-        auto provider = weakProvider.lock();
-        if (!provider) {
-            continue;
-        }
-
-        for (const auto& [prefix, ann] : node->policy->getLocalRib()) {
-            (void)prefix;
-            provider->policy->enqueueAnnouncement(
-                makeForwarded(ann, node->asn, Relationship::CUSTOMER)
-            );
-        }
-    }
-}
-
-static void sendToPeers(const std::shared_ptr<AS>& node) {
-    for (const auto& weakPeer : node->peers) {
-        auto peer = weakPeer.lock();
-        if (!peer) {
-            continue;
-        }
-
-        for (const auto& [prefix, ann] : node->policy->getLocalRib()) {
-            (void)prefix;
-            peer->policy->enqueueAnnouncement(
-                makeForwarded(ann, node->asn, Relationship::PEER)
-            );
-        }
-    }
-}
-
-static void sendToCustomers(const std::shared_ptr<AS>& node) {
-    for (const auto& weakCustomer : node->customers) {
-        auto customer = weakCustomer.lock();
-        if (!customer) {
-            continue;
-        }
-
-        for (const auto& [prefix, ann] : node->policy->getLocalRib()) {
-            (void)prefix;
-            customer->policy->enqueueAnnouncement(
-                makeForwarded(ann, node->asn, Relationship::PROVIDER)
-            );
-        }
-    }
-}
-
-void Graph::propagate(const std::vector<std::vector<std::shared_ptr<AS>>>& ranks) {
+    
+void Graph::propagate(std::vector<std::vector<std::shared_ptr<AS>>>& ranks) {
     // --- PHASE 1: UP ---
-    for (std::size_t rankIndex = 0; rankIndex < ranks.size(); ++rankIndex) {
-        for (const auto& node : ranks[rankIndex]) {
-            sendToProviders(node);
-        }
-
-        if (rankIndex + 1 < ranks.size()) {
-            for (const auto& node : ranks[rankIndex + 1]) {
-                node->policy->processReceived(node->asn);
+    // go from rank 0 upward
+    for (auto& rank : ranks) {
+        for (auto& node : rank) {
+            // send all local RIB announcements to providers
+            for (auto& weakProvider : node->providers) {
+                auto provider = weakProvider.lock();
+                if (!provider) continue;
+                for (auto& [prefix, ann] : node->policy->localRib) {
+                    auto forwarded = makeForwarded(ann, node->asn, Relationship::CUSTOMER);
+                    provider->policy->receivedQueue[prefix].push_back(forwarded);
+                }
             }
+        }
+        // process received queue for next rank up
+        // (handled at start of next iteration when we process that rank)
+        for (auto& node : rank) {
+            node->policy->processReceived();
         }
     }
 
     // --- PHASE 2: ACROSS (peers) ---
+    // first ALL nodes send to peers
     for (auto& [asn, node] : nodes) {
-        (void)asn;
-        sendToPeers(node);
+        for (auto& weakPeer : node->peers) {
+            auto peer = weakPeer.lock();
+            if (!peer) continue;
+            for (auto& [prefix, ann] : node->policy->localRib) {
+                auto forwarded = makeForwarded(ann, node->asn, Relationship::PEER);
+                peer->policy->receivedQueue[prefix].push_back(forwarded);
+            }
+        }
     }
-
+    // then ALL nodes process
     for (auto& [asn, node] : nodes) {
-        (void)asn;
-        node->policy->processReceived(node->asn);
+        node->policy->processReceived();
     }
 
     // --- PHASE 3: DOWN ---
-    for (std::size_t offset = 0; offset < ranks.size(); ++offset) {
-        const std::size_t rankIndex = ranks.size() - 1 - offset;
-        for (const auto& node : ranks[rankIndex]) {
-            sendToCustomers(node);
+    // go from highest rank downward
+    for (int i = ranks.size() - 1; i >= 0; --i) {
+        for (auto& node : ranks[i]) {
+            for (auto& weakCustomer : node->customers) {
+                auto customer = weakCustomer.lock();
+                if (!customer) continue;
+                for (auto& [prefix, ann] : node->policy->localRib) {
+                    auto forwarded = makeForwarded(ann, node->asn, Relationship::PROVIDER);
+                    customer->policy->receivedQueue[prefix].push_back(forwarded);
+                }
+            }
         }
-
-        if (rankIndex > 0) {
-            for (const auto& node : ranks[rankIndex - 1]) {
-                node->policy->processReceived(node->asn);
+        // process the rank below
+        if (i > 0) {
+            for (auto& node : ranks[i - 1]) {
+                node->policy->processReceived();
             }
         }
     }

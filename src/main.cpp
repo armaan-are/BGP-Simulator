@@ -1,4 +1,5 @@
 #include <iostream>
+#include <fstream>
 #include <exception>
 #include "Graph.h"
 #include "Parser.h"
@@ -23,6 +24,21 @@ void printGraphSummary(const Graph& graph) {
     std::cout << "Peer edges: " << (peerEdges / 2) << "\n";
 }
 
+void dumpCSV(const Graph& graph, const std::string& filename) {
+    std::ofstream out(filename);
+    out << "asn,prefix,as_path\n";
+    for (const auto& [asn, node] : graph.nodes) {
+        for (const auto& [prefix, ann] : node->policy->getLocalRib()) {
+            out << asn << "," << prefix << ",";
+            for (std::size_t i = 0; i < ann.as_path.size(); ++i) {
+                if (i > 0) out << "-";
+                out << ann.as_path[i];
+            }
+            out << "\n";
+        }
+    }
+}
+
 int main() {
     Graph graph;
 
@@ -41,9 +57,11 @@ int main() {
     std::cout << "Graph built successfully!\n\n";
 
     printGraphSummary(graph);
+
     auto ranks = graph.flattenGraph();
     graph.seedGraph(1, "1.2.0.0/16");
     graph.propagate(ranks);
+    dumpCSV(graph, "ribs.csv");
 
     return 0;
 }
