@@ -27,6 +27,10 @@ void Graph::addPeer(int as1, int as2) {
     b->peers.push_back(a);
 }
 
+void Graph::enableROV(int asn) {
+    getOrCreateAS(asn)->enableROV();
+}
+
 namespace {
 bool exportToProviderOrPeer(const Announcement& announcement) {
     return announcement.recv_relationship == Relationship::CUSTOMER
@@ -105,9 +109,9 @@ bool Graph::hasCycle() {
     return visitedCount != nodes.size();
 }
 
-std::vector<std::vector<std::shared_ptr<AS>>> Graph::flattenGraph() {
+std::vector<std::vector<std::shared_ptr<AS>>> Graph::flattenGraph() const {
     std::queue<std::shared_ptr<AS>> q;
-    for (auto& [asn, node] : nodes) {
+    for (const auto& [asn, node] : nodes) {
         node->rank = -1;
         if (node->customers.empty()) {
             node->rank = 0;
@@ -136,7 +140,7 @@ std::vector<std::vector<std::shared_ptr<AS>>> Graph::flattenGraph() {
     }
 
     std::vector<std::vector<std::shared_ptr<AS>>> ranks(maxRank + 1);
-    for (auto& [asn, node] : nodes) {
+    for (const auto& [asn, node] : nodes) {
         if (node->rank < 0) {
             node->rank = 0;
         }
@@ -146,7 +150,7 @@ std::vector<std::vector<std::shared_ptr<AS>>> Graph::flattenGraph() {
     return ranks;
 }
 
-void Graph::seedGraph(int asn, const std::string& prefix) {
+void Graph::seedGraph(int asn, const std::string& prefix, bool rovInvalid) {
     auto node = getOrCreateAS(asn);
 
     Announcement ann;
@@ -154,7 +158,7 @@ void Graph::seedGraph(int asn, const std::string& prefix) {
     ann.as_path = {asn};
     ann.next_hop_asn = asn;
     ann.recv_relationship = Relationship::ORIGIN;
-    ann.rov_invalid = false;
+    ann.rov_invalid = rovInvalid;
 
     node->policy->storeAnnouncement(ann);
 }

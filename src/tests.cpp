@@ -3,10 +3,16 @@
 #include <fstream>
 #include <cstdio>
 #include <deque>
+#include <cctype>
+#include <filesystem>
+#include <algorithm>
 #include <stdexcept>
 #include "Graph.h"
 #include "Parser.h"
 #include "BGP.h"
+#include "ROV.h"
+#include "DatasetLoader.h"
+#include "Simulator.h"
 
 // =========================
 // Test 1: Basic Graph Build
@@ -298,6 +304,154 @@ void test_parser_rejects_unsupported_relationship() {
     std::cout << "✅ test_parser_rejects_unsupported_relationship passed\n";
 }
 
+void test_rov_drops_invalid_announcements() {
+    ROV rov;
+
+    Announcement invalid;
+    invalid.prefix = "1.2.0.0/16";
+    invalid.as_path = {20};
+    invalid.next_hop_asn = 20;
+    invalid.recv_relationship = Relationship::CUSTOMER;
+    invalid.rov_invalid = true;
+
+    Announcement valid = invalid;
+    valid.next_hop_asn = 30;
+    valid.as_path = {30};
+    valid.rov_invalid = false;
+
+    rov.enqueueAnnouncement(invalid);
+    rov.enqueueAnnouncement(valid);
+    rov.processReceived(10);
+
+    assert(rov.getLocalRib().count("1.2.0.0/16") == 1);
+    const Announcement& stored = rov.getLocalRib().at("1.2.0.0/16");
+    assert(stored.next_hop_asn == 30);
+    assert(stored.as_path == std::deque<int>({10, 30}));
+
+    std::cout << "✅ test_rov_drops_invalid_announcements passed\n";
+}
+
+void test_dataset_loader_reads_csv_inputs() {
+    namespace fs = std::filesystem;
+
+    const fs::path datasetDir = "tmp_dataset_case";
+    fs::create_directory(datasetDir);
+
+    {
+        std::ofstream anns(datasetDir / "anns.csv");
+        anns << "seed_asn,prefix,rov_invalid\n";
+        anns << "25,1.2.3.0/24,True\n";
+        anns << "27,1.2.0.0/16,False\n";
+    }
+    {
+        std::ofstream rov(datasetDir / "rov_asns.csv");
+        rov << "174\n27\n";
+    }
+    {
+        std::ofstream graphOld(datasetDir / "CAIDAASGraphCollector_2025.10.15.txt");
+        graphOld << "1|2|-1|bgp\n";
+    }
+    {
+        std::ofstream graphNew(datasetDir / "CAIDAASGraphCollector_2025.10.16.txt");
+        graphNew << "2|3|-1|bgp\n";
+    }
+
+    const DatasetPaths paths = DatasetLoader::resolveInputs({datasetDir.string()});
+    assert(paths.graphFile.find("2025.10.16") != std::string::npos);
+
+    const auto announcements = DatasetLoader::loadAnnouncements(paths.announcementsFile);
+    assert(announcements.size() == 2);
+    assert(announcements[0].seedAsn == 25);
+    assert(announcements[0].prefix == "1.2.3.0/24");
+    assert(announcements[0].rovInvalid == true);
+    assert(announcements[1].rovInvalid == false);
+
+    const auto rovAsns = DatasetLoader::loadROVASNs(paths.rovFile);
+    assert(rovAsns.count(174) == 1);
+    assert(rovAsns.count(27) == 1);
+
+    fs::remove_all(datasetDir);
+
+    std::cout << "✅ test_dataset_loader_reads_csv_inputs passed\n";
+}
+
+void test_dataset_loader_accepts_asn_header_alias() {
+    const std::string filename = "tmp_announcements_alias.csv";
+
+    {
+        std::ofstream anns(filename);
+        anns << "asn,prefix,rov_invalid\n";
+        anns << "1,10.0.0.0/24,false\n";
+        anns << "5,20.0.0.0/24,true\n";
+    }
+
+    const auto announcements = DatasetLoader::loadAnnouncements(filename);
+    assert(announcements.size() == 2);
+    assert(announcements[0].seedAsn == 1);
+    assert(announcements[0].prefix == "10.0.0.0/24");
+    assert(announcements[0].rovInvalid == false);
+    assert(announcements[1].seedAsn == 5);
+    assert(announcements[1].rovInvalid == true);
+
+    std::remove(filename.c_str());
+
+    std::cout << "✅ test_dataset_loader_accepts_asn_header_alias passed\n";
+}
+
+namespace {
+std::vector<std::string> loadNormalizedSortedLines(const std::filesystem::path& path) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        throw std::runtime_error("Failed to open file: " + path.string());
+    }
+
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(file, line)) {
+        line.erase(std::remove_if(line.begin(), line.end(), [](unsigned char ch) {
+            return std::isspace(ch);
+        }), line.end());
+        lines.push_back(line);
+    }
+
+    std::sort(lines.begin(), lines.end());
+    return lines;
+}
+
+void runDatasetRegressionCase(const std::filesystem::path& datasetDir, const std::string& outputFilename) {
+    const DatasetPaths paths = DatasetLoader::resolveInputs({datasetDir.string()});
+    Graph graph = Simulator::buildGraph(paths);
+    assert(!graph.hasCycle());
+
+    auto ranks = graph.flattenGraph();
+    graph.propagate(ranks);
+
+    const std::filesystem::path outputPath = std::filesystem::path("tests") / outputFilename;
+    Simulator::dumpCSV(graph, outputPath.string());
+
+    const auto expected = loadNormalizedSortedLines(datasetDir / "ribs.csv");
+    const auto actual = loadNormalizedSortedLines(outputPath);
+    assert(expected == actual);
+
+    std::filesystem::remove(outputPath);
+}
+}
+
+void test_bench2_prefix_dataset_regression() {
+    runDatasetRegressionCase("bench 2/prefix", "bench2_prefix_regression.csv");
+    std::cout << "✅ test_bench2_prefix_dataset_regression passed\n";
+}
+
+void test_bench2_many_dataset_regression() {
+    runDatasetRegressionCase("bench 2/many", "bench2_many_regression.csv");
+    std::cout << "✅ test_bench2_many_dataset_regression passed\n";
+}
+
+void test_bench2_subprefix_dataset_regression() {
+    runDatasetRegressionCase("bench 2/subprefix", "bench2_subprefix_regression.csv");
+    std::cout << "✅ test_bench2_subprefix_dataset_regression passed\n";
+}
+
 // =========================
 // MAIN TEST RUNNER
 // =========================
@@ -315,6 +469,12 @@ int main() {
     test_peer_routes_do_not_propagate_to_other_peers_or_providers();
     test_as_path_loop_is_rejected();
     test_parser_rejects_unsupported_relationship();
+    test_rov_drops_invalid_announcements();
+    test_dataset_loader_reads_csv_inputs();
+    test_dataset_loader_accepts_asn_header_alias();
+    test_bench2_prefix_dataset_regression();
+    test_bench2_many_dataset_regression();
+    test_bench2_subprefix_dataset_regression();
 
     std::cout << "\n🎉 All tests passed!\n";
     return 0;

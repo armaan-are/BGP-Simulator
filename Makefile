@@ -40,14 +40,17 @@ print:
 # TEST BUILD
 # =========================
 
-TEST_OBJ = build/AS.o build/BGP.o build/Graph.o build/parser.o build/tests.o
+TEST_OBJ = build/AS.o build/BGP.o build/DatasetLoader.o build/Graph.o build/ROV.o build/Simulator.o build/parser.o build/tests.o
 
 build/tests.o: src/tests.cpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -c src/tests.cpp -o build/tests.o
 
-test: $(TEST_OBJ)
+test_runner: $(TEST_OBJ)
 	$(CXX) $(CXXFLAGS) $(TEST_OBJ) -o test_runner
+
+test: test_runner
+	./test_runner
 
 # =========================
 # CLEAN

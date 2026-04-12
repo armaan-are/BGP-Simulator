@@ -1,12 +1,14 @@
 #include <iostream>
-#include <fstream>
+#include <algorithm>
 #include <exception>
 #include "Graph.h"
-#include "Parser.h"
+#include "DatasetLoader.h"
+#include "Simulator.h"
 
 namespace {
 constexpr int EXIT_PARSE_ERROR = 1;
 constexpr int EXIT_HIERARCHY_CYCLE = 2;
+constexpr int EXIT_USAGE_ERROR = 3;
 }
 
 void printGraphSummary(const Graph& graph) {
@@ -24,29 +26,36 @@ void printGraphSummary(const Graph& graph) {
     std::cout << "Peer edges: " << (peerEdges / 2) << "\n";
 }
 
-void dumpCSV(const Graph& graph, const std::string& filename) {
-    std::ofstream out(filename);
-    out << "asn,prefix,as_path\n";
-    for (const auto& [asn, node] : graph.nodes) {
-        for (const auto& [prefix, ann] : node->policy->getLocalRib()) {
-            out << asn << "," << prefix << ",";
-            for (std::size_t i = 0; i < ann.as_path.size(); ++i) {
-                if (i > 0) out << "-";
-                out << ann.as_path[i];
-            }
-            out << "\n";
-        }
-    }
-}
-
-int main() {
+int main(int argc, char* argv[]) {
     Graph graph;
+    std::string outputFile = "ribs.csv";
 
     try {
-        Parser::parseFile("data/as_graph.txt", graph);
+        if (argc < 2 || argc > 5) {
+            throw std::runtime_error(
+                "Usage: ./simulator <dataset_dir> [output_csv]\n"
+                "   or: ./simulator <graph_file> <anns.csv> <rov_asns.csv> [output_csv]"
+            );
+        }
+
+        std::vector<std::string> inputArgs;
+        if (argc == 2 || argc == 3) {
+            inputArgs.push_back(argv[1]);
+            if (argc == 3) {
+                outputFile = argv[2];
+            }
+        } else {
+            inputArgs.assign(argv + 1, argv + 4);
+            if (argc == 5) {
+                outputFile = argv[4];
+            }
+        }
+
+        const DatasetPaths paths = DatasetLoader::resolveInputs(inputArgs);
+        graph = Simulator::buildGraph(paths);
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << "\n";
-        return EXIT_PARSE_ERROR;
+        return (argc < 2 || argc > 5) ? EXIT_USAGE_ERROR : EXIT_PARSE_ERROR;
     }
 
     if (graph.hasCycle()) {
@@ -59,9 +68,8 @@ int main() {
     printGraphSummary(graph);
 
     auto ranks = graph.flattenGraph();
-    graph.seedGraph(1, "1.2.0.0/16");
     graph.propagate(ranks);
-    dumpCSV(graph, "ribs.csv");
+    Simulator::dumpCSV(graph, outputFile);
 
     return 0;
 }

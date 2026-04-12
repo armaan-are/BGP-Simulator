@@ -1,9 +1,11 @@
 #include "BGP.h"
 
+bool BGP::shouldAccept(const Announcement& announcement) const {
+    (void)announcement;
+    return true;
+}
+
 bool BGP::isBetter(const Announcement& incoming, const Announcement& stored) const {
-    if (incoming.rov_invalid != stored.rov_invalid) {
-        return !incoming.rov_invalid;
-    }
     if (incoming.recv_relationship != stored.recv_relationship) {
         return incoming.recv_relationship > stored.recv_relationship;
     }
@@ -35,6 +37,10 @@ LocalRib& BGP::getLocalRib() {
 void BGP::processReceived(int localAsn) {
     for (const auto& [prefix, announcements] : receivedQueue) {
         for (const Announcement& ann : announcements) {
+            if (!shouldAccept(ann)) {
+                continue;
+            }
+
             bool pathContainsLocalAsn = false;
             for (int asn : ann.as_path) {
                 if (asn == localAsn) {

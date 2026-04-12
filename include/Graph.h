@@ -12,8 +12,9 @@ public:
 
     void addProviderCustomer(int provider, int customer);
     void addPeer(int as1, int as2);
+    void enableROV(int asn);
     bool hasCycle();
-    std::vector<std::vector<std::shared_ptr<AS>>> flattenGraph();
-    void seedGraph(int asn, const std::string& prefix);
+    std::vector<std::vector<std::shared_ptr<AS>>> flattenGraph() const;
+    void seedGraph(int asn, const std::string& prefix, bool rovInvalid = false);
     void propagate(const std::vector<std::vector<std::shared_ptr<AS>>>& ranks);
 };

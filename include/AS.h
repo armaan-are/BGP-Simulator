@@ -13,6 +13,7 @@ public:
     std::vector<std::weak_ptr<AS>> peers;
 
     explicit AS(int asn);
+    void enableROV();
     int rank = -1; // Im storing -1 as the default value bc -1 will be the value for unassigned rank
 
     std::unique_ptr<Policy> policy;
