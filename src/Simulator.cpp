@@ -4,6 +4,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <cerrno>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -12,6 +13,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "Parser.h"
 
@@ -68,8 +72,89 @@ struct SeedRoute {
 
 struct FastSimulation {
     std::vector<int> nodeAsns;
-    std::vector<int> nodeOrderByAsn;
     std::vector<PrefixResult> prefixResults;
+};
+
+class OutputWriter {
+public:
+    OutputWriter(const std::string& filename, std::uint64_t reservedBytes)
+        : fd_(::open(filename.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)) {
+        if (fd_ == -1) {
+            throw std::runtime_error("Failed to open output file: " + filename);
+        }
+
+        reserveFileSpace(reservedBytes);
+    }
+
+    ~OutputWriter() {
+        if (fd_ != -1) {
+            ::close(fd_);
+        }
+    }
+
+    OutputWriter(const OutputWriter&) = delete;
+    OutputWriter& operator=(const OutputWriter&) = delete;
+
+    void write(const std::string& buffer) {
+        const char* data = buffer.data();
+        std::size_t remaining = buffer.size();
+
+        while (remaining > 0) {
+            const ssize_t written = ::write(fd_, data, remaining);
+            if (written == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::runtime_error("Failed to write CSV output");
+            }
+
+            data += written;
+            remaining -= static_cast<std::size_t>(written);
+            bytesWritten_ += static_cast<std::uint64_t>(written);
+        }
+    }
+
+    void finalize() {
+        if (fd_ == -1) {
+            return;
+        }
+
+        if (::ftruncate(fd_, static_cast<off_t>(bytesWritten_)) == -1) {
+            throw std::runtime_error("Failed to finalize output file size");
+        }
+
+        if (::close(fd_) == -1) {
+            fd_ = -1;
+            throw std::runtime_error("Failed to close output file");
+        }
+        fd_ = -1;
+    }
+
+private:
+    void reserveFileSpace(std::uint64_t reservedBytes) {
+        if (reservedBytes == 0) {
+            return;
+        }
+
+#ifdef __APPLE__
+        fstore_t store{};
+        store.fst_flags = F_ALLOCATECONTIG;
+        store.fst_posmode = F_PEOFPOSMODE;
+        store.fst_offset = 0;
+        store.fst_length = static_cast<off_t>(reservedBytes);
+
+        if (::fcntl(fd_, F_PREALLOCATE, &store) == -1) {
+            store.fst_flags = F_ALLOCATEALL;
+            (void)::fcntl(fd_, F_PREALLOCATE, &store);
+        }
+#endif
+
+        (void)::ftruncate(fd_, static_cast<off_t>(reservedBytes));
+        (void)::lseek(fd_, 0, SEEK_SET);
+    }
+
+    int fd_ = -1;
+    std::uint64_t bytesWritten_ = 0;
 };
 
 bool isBetterRoute(
@@ -191,14 +276,6 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
     for (std::size_t i = 0; i < denseNodes.size(); ++i) {
         simulation.nodeAsns[i] = denseNodes[i].asn;
     }
-    simulation.nodeOrderByAsn.resize(denseNodes.size());
-    for (std::size_t i = 0; i < denseNodes.size(); ++i) {
-        simulation.nodeOrderByAsn[i] = static_cast<int>(i);
-    }
-    std::sort(simulation.nodeOrderByAsn.begin(), simulation.nodeOrderByAsn.end(), [&](int left, int right) {
-        return denseNodes[static_cast<std::size_t>(left)].asn < denseNodes[static_cast<std::size_t>(right)].asn;
-    });
-
     simulation.prefixResults.resize(graph.prefixCount());
     for (PrefixResult& result : simulation.prefixResults) {
         result.routes.resize(denseNodes.size());
@@ -414,9 +491,62 @@ void flushBuffer(std::ofstream& out, std::string& buffer) {
     buffer.clear();
 }
 
-std::string buildFastCSVChunk(
-    const Graph& graph,
+void flushBuffer(OutputWriter& out, std::string& buffer) {
+    out.write(buffer);
+    buffer.clear();
+}
+
+std::size_t countIntChars(int value) {
+    std::size_t digits = value <= 0 ? 1 : 0;
+    while (value != 0) {
+        value /= 10;
+        ++digits;
+    }
+    return digits;
+}
+
+std::uint64_t estimateFastCSVSize(
     const FastSimulation& simulation,
+    const std::vector<std::string>& asnFragments,
+    const std::vector<std::string>& prefixFragments
+) {
+    std::uint64_t totalBytes = sizeof("asn,prefix,as_path\n") - 1;
+
+    for (std::size_t prefixIndex = 0; prefixIndex < simulation.prefixResults.size(); ++prefixIndex) {
+        const PrefixResult& result = simulation.prefixResults[prefixIndex];
+        const std::size_t prefixFragmentSize = prefixFragments[prefixIndex].size();
+
+        for (std::size_t nodeId = 0; nodeId < result.routes.size(); ++nodeId) {
+            const FastRoute& route = result.routes[nodeId];
+            if (!route.valid) {
+                continue;
+            }
+
+            totalBytes += asnFragments[nodeId].size();
+            totalBytes += prefixFragmentSize;
+            totalBytes += 3;
+
+            bool first = true;
+            for (int cursor = route.pathHead; cursor != -1; cursor = result.pathLinks[static_cast<std::size_t>(cursor)].prev) {
+                if (!first) {
+                    totalBytes += 2;
+                }
+                first = false;
+                totalBytes += countIntChars(result.pathLinks[static_cast<std::size_t>(cursor)].asn);
+            }
+
+            if (route.pathLength == 1) {
+                ++totalBytes;
+            }
+        }
+    }
+
+    return totalBytes;
+}
+
+std::string buildFastCSVChunk(
+    const FastSimulation& simulation,
+    const std::vector<std::string>& asnFragments,
     const std::vector<std::string>& prefixFragments,
     std::size_t begin,
     std::size_t end
@@ -424,19 +554,18 @@ std::string buildFastCSVChunk(
     std::string buffer;
     buffer.reserve(OUTPUT_BUFFER_LIMIT);
 
-    for (std::size_t orderIndex = begin; orderIndex < end; ++orderIndex) {
-        const int nodeId = simulation.nodeOrderByAsn[orderIndex];
-        const int asn = simulation.nodeAsns[static_cast<std::size_t>(nodeId)];
+    for (std::size_t prefixIndex = begin; prefixIndex < end; ++prefixIndex) {
+        const PrefixResult& result = simulation.prefixResults[prefixIndex];
+        const std::string& prefixFragment = prefixFragments[prefixIndex];
 
-        for (PrefixId prefixId = 0; prefixId < graph.prefixCount(); ++prefixId) {
-            const PrefixResult& result = simulation.prefixResults[static_cast<std::size_t>(prefixId)];
-            const FastRoute& route = result.routes[static_cast<std::size_t>(nodeId)];
+        for (std::size_t nodeId = 0; nodeId < result.routes.size(); ++nodeId) {
+            const FastRoute& route = result.routes[nodeId];
             if (!route.valid) {
                 continue;
             }
 
-            appendInt(buffer, asn);
-            buffer += prefixFragments[static_cast<std::size_t>(prefixId)];
+            buffer += asnFragments[nodeId];
+            buffer += prefixFragment;
 
             bool first = true;
             for (int cursor = route.pathHead; cursor != -1; cursor = result.pathLinks[static_cast<std::size_t>(cursor)].prev) {
@@ -595,52 +724,52 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
     printTiming("fast_simulate_routes_total", std::chrono::steady_clock::now() - simulationStart);
 
     const auto csvStart = std::chrono::steady_clock::now();
-    std::ofstream out(filename);
-    if (!out.is_open()) {
-        throw std::runtime_error("Failed to open output file: " + filename);
+    std::vector<std::string> asnFragments(simulation.nodeAsns.size());
+    for (std::size_t nodeId = 0; nodeId < simulation.nodeAsns.size(); ++nodeId) {
+        std::string fragment;
+        fragment.reserve(16);
+        appendInt(fragment, simulation.nodeAsns[nodeId]);
+        fragment += ",";
+        asnFragments[nodeId] = std::move(fragment);
     }
-
-    std::string buffer;
-    buffer.reserve(OUTPUT_BUFFER_LIMIT);
-    buffer += "asn,prefix,as_path\n";
     std::vector<std::string> prefixFragments(graph.prefixCount());
     for (PrefixId prefixId = 0; prefixId < graph.prefixCount(); ++prefixId) {
-        std::string fragment = ",";
+        std::string fragment;
         fragment += graph.getPrefix(prefixId);
         fragment += ",\"(";
         prefixFragments[static_cast<std::size_t>(prefixId)] = std::move(fragment);
     }
 
+    OutputWriter out(filename, estimateFastCSVSize(simulation, asnFragments, prefixFragments));
+
+    std::string buffer;
+    buffer.reserve(OUTPUT_BUFFER_LIMIT);
+    buffer += "asn,prefix,as_path\n";
+
     const unsigned int workerCount = std::min<unsigned int>(
         MAX_CSV_WORKERS,
         std::max(1u, std::thread::hardware_concurrency() == 0 ? 1u : std::thread::hardware_concurrency())
     );
-    if (workerCount < 2 || simulation.nodeOrderByAsn.size() < 1024) {
-        buffer += buildFastCSVChunk(graph, simulation, prefixFragments, 0, simulation.nodeOrderByAsn.size());
+    if (workerCount < 2 || graph.prefixCount() < 2) {
+        buffer += buildFastCSVChunk(simulation, asnFragments, prefixFragments, 0, graph.prefixCount());
     } else {
-        const std::size_t chunkSize = (simulation.nodeOrderByAsn.size() + workerCount - 1) / workerCount;
+        const std::size_t chunkSize = (graph.prefixCount() + workerCount - 1) / workerCount;
         std::vector<std::string> chunks(workerCount);
         std::vector<std::thread> workers;
         workers.reserve(workerCount - 1);
 
         for (unsigned int worker = 1; worker < workerCount; ++worker) {
             const std::size_t begin = worker * chunkSize;
-            const std::size_t end = std::min(simulation.nodeOrderByAsn.size(), begin + chunkSize);
+            const std::size_t end = std::min(graph.prefixCount(), begin + chunkSize);
             if (begin >= end) {
                 break;
             }
             workers.emplace_back([&, worker, begin, end]() {
-                chunks[worker] = buildFastCSVChunk(graph, simulation, prefixFragments, begin, end);
+                chunks[worker] = buildFastCSVChunk(simulation, asnFragments, prefixFragments, begin, end);
             });
         }
 
-        chunks[0] = buildFastCSVChunk(
-            graph,
-            simulation,
-            prefixFragments,
-            0,
-            std::min(simulation.nodeOrderByAsn.size(), chunkSize)
-        );
+        chunks[0] = buildFastCSVChunk(simulation, asnFragments, prefixFragments, 0, std::min(graph.prefixCount(), chunkSize));
         for (auto& worker : workers) {
             worker.join();
         }
@@ -656,6 +785,7 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
     if (!buffer.empty()) {
         flushBuffer(out, buffer);
     }
+    out.finalize();
     printTiming("fast_write_csv", std::chrono::steady_clock::now() - csvStart);
 }
 

@@ -314,6 +314,8 @@ Why this is faster:
 - less overhead from many small writes
 - better throughput when dumping large routing tables
 
+The specialized CLI fast path also preallocates the output file size before streaming the CSV. That removes most of the first-run penalty from creating a brand-new large output file, so the first run and later runs stay much closer together.
+
 ### 9. Dense-prefix scan optimization for small prefix counts
 
 When the number of prefixes is small enough, the CSV dump uses a dense scan path.
