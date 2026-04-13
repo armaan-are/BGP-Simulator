@@ -156,14 +156,34 @@ void Graph::reservePolicyStorage() {
     }
 }
 
+void Graph::finalizeTopology() {
+    for (const auto& [asn, node] : nodes) {
+        (void)asn;
+        std::sort(node->providers.begin(), node->providers.end(), [](const AS* left, const AS* right) {
+            return left->asn < right->asn;
+        });
+        node->providers.erase(std::unique(node->providers.begin(), node->providers.end()), node->providers.end());
+
+        std::sort(node->customers.begin(), node->customers.end(), [](const AS* left, const AS* right) {
+            return left->asn < right->asn;
+        });
+        node->customers.erase(std::unique(node->customers.begin(), node->customers.end()), node->customers.end());
+
+        std::sort(node->peers.begin(), node->peers.end(), [](const AS* left, const AS* right) {
+            return left->asn < right->asn;
+        });
+        node->peers.erase(std::unique(node->peers.begin(), node->peers.end()), node->peers.end());
+    }
+}
+
 bool Graph::hasCycle() {
-    std::unordered_map<int, std::size_t> indegree;
+    std::unordered_map<const AS*, std::size_t> indegree;
     indegree.reserve(nodes.size());
 
     std::queue<AS*> ready;
 
     for (const auto& [asn, node] : nodes) {
-        indegree.emplace(asn, node->providers.size());
+        indegree.emplace(node.get(), node->providers.size());
         if (node->providers.empty()) {
             ready.push(node.get());
         }
@@ -177,7 +197,7 @@ bool Graph::hasCycle() {
         ++visitedCount;
 
         for (AS* customer : node->customers) {
-            auto indegreeIt = indegree.find(customer->asn);
+            auto indegreeIt = indegree.find(customer);
             if (indegreeIt == indegree.end() || indegreeIt->second == 0) {
                 continue;
             }

@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -11,12 +14,11 @@
 #include <vector>
 
 #include "Parser.h"
-#include "ROV.h"
 
 namespace Simulator {
 
 namespace {
-constexpr std::size_t OUTPUT_BUFFER_LIMIT = 1 << 20;
+constexpr std::size_t OUTPUT_BUFFER_LIMIT = 4 << 20;
 constexpr unsigned int MAX_CSV_WORKERS = 2;
 constexpr std::size_t DENSE_PREFIX_SCAN_LIMIT = 4096;
 constexpr unsigned int MAX_PREFIX_WORKERS = 2;
@@ -43,15 +45,30 @@ struct FastRoute {
     bool valid = false;
 };
 
+struct RouteCandidate {
+    const FastRoute* baseRoute = nullptr;
+    int nextHopAsn = 0;
+    int pathLength = 0;
+    Relationship relationship = Relationship::PROVIDER;
+
+    [[nodiscard]] bool valid() const {
+        return baseRoute != nullptr;
+    }
+};
+
 struct PrefixResult {
     std::vector<FastRoute> routes;
     std::vector<PathLink> pathLinks;
 };
 
+struct SeedRoute {
+    int nodeId = 0;
+    bool rovInvalid = false;
+};
+
 struct FastSimulation {
     std::vector<int> nodeAsns;
-    std::vector<int> sortedAsnIndices;
-    std::vector<PrefixId> sortedPrefixIds;
+    std::vector<int> nodeOrderByAsn;
     std::vector<PrefixResult> prefixResults;
 };
 
@@ -73,13 +90,18 @@ bool isBetterRoute(
     return incomingNextHopAsn < stored.nextHopAsn;
 }
 
-bool pathContainsAsn(const std::vector<PathLink>& pathLinks, int head, int targetAsn) {
-    for (int cursor = head; cursor != -1; cursor = pathLinks[static_cast<std::size_t>(cursor)].prev) {
-        if (pathLinks[static_cast<std::size_t>(cursor)].asn == targetAsn) {
-            return true;
-        }
+bool timingEnabled() {
+    const char* value = std::getenv("SIMULATOR_TIMING");
+    return value != nullptr && std::string_view(value) == "1";
+}
+
+void printTiming(const char* label, std::chrono::steady_clock::duration duration) {
+    if (!timingEnabled()) {
+        return;
     }
-    return false;
+
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
+    std::cerr << "[timing] " << label << ": " << milliseconds << " ms\n";
 }
 
 int appendPath(std::vector<PathLink>& pathLinks, int asn, int prev) {
@@ -87,24 +109,23 @@ int appendPath(std::vector<PathLink>& pathLinks, int asn, int prev) {
     return static_cast<int>(pathLinks.size() - 1);
 }
 
-FastRoute makeExtendedRoute(
+FastRoute materializeRoute(
     const DenseNode& receiver,
-    const DenseNode& sender,
-    const FastRoute& baseRoute,
-    Relationship receivedRelationship,
+    const RouteCandidate& candidate,
     std::vector<PathLink>& pathLinks
 ) {
     FastRoute extended;
     extended.valid = true;
-    extended.relationship = receivedRelationship;
-    extended.pathLength = baseRoute.pathLength + 1;
-    extended.nextHopAsn = sender.asn;
-    extended.rovInvalid = baseRoute.rovInvalid;
-    extended.pathHead = appendPath(pathLinks, receiver.asn, baseRoute.pathHead);
+    extended.relationship = candidate.relationship;
+    extended.pathLength = candidate.pathLength;
+    extended.nextHopAsn = candidate.nextHopAsn;
+    extended.rovInvalid = candidate.baseRoute->rovInvalid;
+    extended.pathHead = appendPath(pathLinks, receiver.asn, candidate.baseRoute->pathHead);
     return extended;
 }
 
 FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vector<AS*>>& ranks) {
+    const auto setupStart = std::chrono::steady_clock::now();
     std::vector<AS*> nodePtrs;
     nodePtrs.reserve(graph.nodes.size());
     for (const auto& [asn, node] : graph.nodes) {
@@ -123,7 +144,7 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
         const AS* node = nodePtrs[i];
         DenseNode& dense = denseNodes[i];
         dense.asn = node->asn;
-        dense.rovEnabled = dynamic_cast<const ROV*>(node->policy.get()) != nullptr;
+        dense.rovEnabled = node->rovEnabled;
         dense.providers.reserve(node->providers.size());
         dense.customers.reserve(node->customers.size());
         dense.peers.reserve(node->peers.size());
@@ -150,25 +171,32 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
         denseRanks.push_back(std::move(denseRank));
     }
 
+    std::vector<std::vector<SeedRoute>> seedRoutesByPrefix(graph.prefixCount());
+    for (std::size_t nodeIdx = 0; nodeIdx < nodePtrs.size(); ++nodeIdx) {
+        const auto& prefixes = nodePtrs[nodeIdx]->policy->getActiveLocalPrefixes();
+        for (const PrefixId prefixId : prefixes) {
+            const Announcement* route = nodePtrs[nodeIdx]->policy->getRoute(prefixId);
+            if (route == nullptr || route->recv_relationship != Relationship::ORIGIN) {
+                continue;
+            }
+            seedRoutesByPrefix[static_cast<std::size_t>(prefixId)].push_back({
+                static_cast<int>(nodeIdx),
+                route->rov_invalid,
+            });
+        }
+    }
+
     FastSimulation simulation;
     simulation.nodeAsns.resize(denseNodes.size());
     for (std::size_t i = 0; i < denseNodes.size(); ++i) {
         simulation.nodeAsns[i] = denseNodes[i].asn;
     }
-    simulation.sortedAsnIndices.resize(denseNodes.size());
+    simulation.nodeOrderByAsn.resize(denseNodes.size());
     for (std::size_t i = 0; i < denseNodes.size(); ++i) {
-        simulation.sortedAsnIndices[i] = static_cast<int>(i);
+        simulation.nodeOrderByAsn[i] = static_cast<int>(i);
     }
-    std::sort(simulation.sortedAsnIndices.begin(), simulation.sortedAsnIndices.end(), [&](int left, int right) {
+    std::sort(simulation.nodeOrderByAsn.begin(), simulation.nodeOrderByAsn.end(), [&](int left, int right) {
         return denseNodes[static_cast<std::size_t>(left)].asn < denseNodes[static_cast<std::size_t>(right)].asn;
-    });
-
-    simulation.sortedPrefixIds.resize(graph.prefixCount());
-    for (PrefixId prefixId = 0; prefixId < static_cast<PrefixId>(graph.prefixCount()); ++prefixId) {
-        simulation.sortedPrefixIds[static_cast<std::size_t>(prefixId)] = prefixId;
-    }
-    std::sort(simulation.sortedPrefixIds.begin(), simulation.sortedPrefixIds.end(), [&](PrefixId left, PrefixId right) {
-        return graph.getPrefix(left) < graph.getPrefix(right);
     });
 
     simulation.prefixResults.resize(graph.prefixCount());
@@ -176,36 +204,34 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
         result.routes.resize(denseNodes.size());
         result.pathLinks.reserve(denseNodes.size() * 2);
     }
+    printTiming("fast_setup", std::chrono::steady_clock::now() - setupStart);
 
     const unsigned int workerCount = std::min<unsigned int>(
         MAX_PREFIX_WORKERS,
         std::max(1u, std::thread::hardware_concurrency() == 0 ? 1u : std::thread::hardware_concurrency())
     );
 
+    const auto simulationStart = std::chrono::steady_clock::now();
     auto processPrefixRange = [&](std::size_t begin, std::size_t end) {
         for (std::size_t prefixIndex = begin; prefixIndex < end; ++prefixIndex) {
             PrefixResult& result = simulation.prefixResults[prefixIndex];
+            const auto& seedRoutes = seedRoutesByPrefix[prefixIndex];
 
-            for (std::size_t nodeIdx = 0; nodeIdx < nodePtrs.size(); ++nodeIdx) {
-                const Announcement* seedRoute = nodePtrs[nodeIdx]->policy->getRoute(static_cast<PrefixId>(prefixIndex));
-                if (seedRoute == nullptr || seedRoute->recv_relationship != Relationship::ORIGIN) {
-                    continue;
-                }
-
+            for (const SeedRoute& seedRoute : seedRoutes) {
                 FastRoute route;
                 route.valid = true;
                 route.relationship = Relationship::ORIGIN;
                 route.pathLength = 1;
-                route.nextHopAsn = denseNodes[nodeIdx].asn;
-                route.rovInvalid = seedRoute->rov_invalid;
-                route.pathHead = appendPath(result.pathLinks, denseNodes[nodeIdx].asn, -1);
-                result.routes[nodeIdx] = route;
+                route.nextHopAsn = denseNodes[static_cast<std::size_t>(seedRoute.nodeId)].asn;
+                route.rovInvalid = seedRoute.rovInvalid;
+                route.pathHead = appendPath(result.pathLinks, denseNodes[static_cast<std::size_t>(seedRoute.nodeId)].asn, -1);
+                result.routes[static_cast<std::size_t>(seedRoute.nodeId)] = route;
             }
 
             for (const auto& rank : denseRanks) {
                 for (int nodeId : rank) {
                     FastRoute bestRoute = result.routes[static_cast<std::size_t>(nodeId)];
-                    bool updated = false;
+                    RouteCandidate bestCandidate;
 
                     for (int customerId : denseNodes[static_cast<std::size_t>(nodeId)].customers) {
                         const FastRoute& customerRoute = result.routes[static_cast<std::size_t>(customerId)];
@@ -219,9 +245,6 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                         if (denseNodes[static_cast<std::size_t>(nodeId)].rovEnabled && customerRoute.rovInvalid) {
                             continue;
                         }
-                        if (pathContainsAsn(result.pathLinks, customerRoute.pathHead, denseNodes[static_cast<std::size_t>(nodeId)].asn)) {
-                            continue;
-                        }
 
                         const int candidatePathLength = customerRoute.pathLength + 1;
                         const int candidateNextHop = denseNodes[static_cast<std::size_t>(customerId)].asn;
@@ -229,18 +252,24 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                             continue;
                         }
 
-                        bestRoute = makeExtendedRoute(
-                            denseNodes[static_cast<std::size_t>(nodeId)],
-                            denseNodes[static_cast<std::size_t>(customerId)],
-                            customerRoute,
+                        bestCandidate = {
+                            &customerRoute,
+                            candidateNextHop,
+                            candidatePathLength,
                             Relationship::CUSTOMER,
-                            result.pathLinks
-                        );
-                        updated = true;
+                        };
+                        bestRoute.valid = true;
+                        bestRoute.relationship = Relationship::CUSTOMER;
+                        bestRoute.pathLength = candidatePathLength;
+                        bestRoute.nextHopAsn = candidateNextHop;
                     }
 
-                    if (updated) {
-                        result.routes[static_cast<std::size_t>(nodeId)] = bestRoute;
+                    if (bestCandidate.valid()) {
+                        result.routes[static_cast<std::size_t>(nodeId)] = materializeRoute(
+                            denseNodes[static_cast<std::size_t>(nodeId)],
+                            bestCandidate,
+                            result.pathLinks
+                        );
                     }
                 }
             }
@@ -248,7 +277,7 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
             const std::vector<FastRoute> routesBeforePeers = result.routes;
             for (std::size_t nodeId = 0; nodeId < denseNodes.size(); ++nodeId) {
                 FastRoute bestRoute = result.routes[nodeId];
-                bool updated = false;
+                RouteCandidate bestCandidate;
 
                 for (int peerId : denseNodes[nodeId].peers) {
                     const FastRoute& peerRoute = routesBeforePeers[static_cast<std::size_t>(peerId)];
@@ -262,35 +291,33 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                     if (denseNodes[nodeId].rovEnabled && peerRoute.rovInvalid) {
                         continue;
                     }
-                    if (pathContainsAsn(result.pathLinks, peerRoute.pathHead, denseNodes[nodeId].asn)) {
-                        continue;
-                    }
-
                     const int candidatePathLength = peerRoute.pathLength + 1;
                     const int candidateNextHop = denseNodes[static_cast<std::size_t>(peerId)].asn;
                     if (!isBetterRoute(Relationship::PEER, candidatePathLength, candidateNextHop, bestRoute)) {
                         continue;
                     }
 
-                    bestRoute = makeExtendedRoute(
-                        denseNodes[nodeId],
-                        denseNodes[static_cast<std::size_t>(peerId)],
-                        peerRoute,
+                    bestCandidate = {
+                        &peerRoute,
+                        candidateNextHop,
+                        candidatePathLength,
                         Relationship::PEER,
-                        result.pathLinks
-                    );
-                    updated = true;
+                    };
+                    bestRoute.valid = true;
+                    bestRoute.relationship = Relationship::PEER;
+                    bestRoute.pathLength = candidatePathLength;
+                    bestRoute.nextHopAsn = candidateNextHop;
                 }
 
-                if (updated) {
-                    result.routes[nodeId] = bestRoute;
+                if (bestCandidate.valid()) {
+                    result.routes[nodeId] = materializeRoute(denseNodes[nodeId], bestCandidate, result.pathLinks);
                 }
             }
 
             for (auto rankIt = denseRanks.rbegin(); rankIt != denseRanks.rend(); ++rankIt) {
                 for (int nodeId : *rankIt) {
                     FastRoute bestRoute = result.routes[static_cast<std::size_t>(nodeId)];
-                    bool updated = false;
+                    RouteCandidate bestCandidate;
 
                     for (int providerId : denseNodes[static_cast<std::size_t>(nodeId)].providers) {
                         const FastRoute& providerRoute = result.routes[static_cast<std::size_t>(providerId)];
@@ -300,9 +327,6 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                         if (denseNodes[static_cast<std::size_t>(nodeId)].rovEnabled && providerRoute.rovInvalid) {
                             continue;
                         }
-                        if (pathContainsAsn(result.pathLinks, providerRoute.pathHead, denseNodes[static_cast<std::size_t>(nodeId)].asn)) {
-                            continue;
-                        }
 
                         const int candidatePathLength = providerRoute.pathLength + 1;
                         const int candidateNextHop = denseNodes[static_cast<std::size_t>(providerId)].asn;
@@ -310,18 +334,24 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                             continue;
                         }
 
-                        bestRoute = makeExtendedRoute(
-                            denseNodes[static_cast<std::size_t>(nodeId)],
-                            denseNodes[static_cast<std::size_t>(providerId)],
-                            providerRoute,
+                        bestCandidate = {
+                            &providerRoute,
+                            candidateNextHop,
+                            candidatePathLength,
                             Relationship::PROVIDER,
-                            result.pathLinks
-                        );
-                        updated = true;
+                        };
+                        bestRoute.valid = true;
+                        bestRoute.relationship = Relationship::PROVIDER;
+                        bestRoute.pathLength = candidatePathLength;
+                        bestRoute.nextHopAsn = candidateNextHop;
                     }
 
-                    if (updated) {
-                        result.routes[static_cast<std::size_t>(nodeId)] = bestRoute;
+                    if (bestCandidate.valid()) {
+                        result.routes[static_cast<std::size_t>(nodeId)] = materializeRoute(
+                            denseNodes[static_cast<std::size_t>(nodeId)],
+                            bestCandidate,
+                            result.pathLinks
+                        );
                     }
                 }
             }
@@ -351,6 +381,7 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
             worker.join();
         }
     }
+    printTiming("fast_simulation", std::chrono::steady_clock::now() - simulationStart);
 
     return simulation;
 }
@@ -381,6 +412,49 @@ void appendASPath(std::string& buffer, const std::vector<int>& path) {
 void flushBuffer(std::ofstream& out, std::string& buffer) {
     out.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     buffer.clear();
+}
+
+std::string buildFastCSVChunk(
+    const Graph& graph,
+    const FastSimulation& simulation,
+    const std::vector<std::string>& prefixFragments,
+    std::size_t begin,
+    std::size_t end
+) {
+    std::string buffer;
+    buffer.reserve(OUTPUT_BUFFER_LIMIT);
+
+    for (std::size_t orderIndex = begin; orderIndex < end; ++orderIndex) {
+        const int nodeId = simulation.nodeOrderByAsn[orderIndex];
+        const int asn = simulation.nodeAsns[static_cast<std::size_t>(nodeId)];
+
+        for (PrefixId prefixId = 0; prefixId < graph.prefixCount(); ++prefixId) {
+            const PrefixResult& result = simulation.prefixResults[static_cast<std::size_t>(prefixId)];
+            const FastRoute& route = result.routes[static_cast<std::size_t>(nodeId)];
+            if (!route.valid) {
+                continue;
+            }
+
+            appendInt(buffer, asn);
+            buffer += prefixFragments[static_cast<std::size_t>(prefixId)];
+
+            bool first = true;
+            for (int cursor = route.pathHead; cursor != -1; cursor = result.pathLinks[static_cast<std::size_t>(cursor)].prev) {
+                if (!first) {
+                    buffer += ", ";
+                }
+                first = false;
+                appendInt(buffer, result.pathLinks[static_cast<std::size_t>(cursor)].asn);
+            }
+
+            if (route.pathLength == 1) {
+                buffer += ",";
+            }
+            buffer += ")\"\n";
+        }
+    }
+
+    return buffer;
 }
 
 std::string buildCSVChunk(const Graph& graph, const std::vector<int>& asns, std::size_t begin, std::size_t end) {
@@ -450,6 +524,7 @@ Graph buildGraph(const DatasetPaths& paths) {
     for (const auto& announcement : announcements) {
         graph.seedGraph(announcement.seedAsn, announcement.prefix, announcement.rovInvalid);
     }
+    graph.finalizeTopology();
     graph.reservePolicyStorage();
 
     return graph;
@@ -515,8 +590,11 @@ void dumpCSV(const Graph& graph, const std::string& filename) {
 }
 
 void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, const std::string& filename) {
+    const auto simulationStart = std::chrono::steady_clock::now();
     const FastSimulation simulation = simulateFastRoutes(graph, ranks);
+    printTiming("fast_simulate_routes_total", std::chrono::steady_clock::now() - simulationStart);
 
+    const auto csvStart = std::chrono::steady_clock::now();
     std::ofstream out(filename);
     if (!out.is_open()) {
         throw std::runtime_error("Failed to open output file: " + filename);
@@ -525,34 +603,50 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
     std::string buffer;
     buffer.reserve(OUTPUT_BUFFER_LIMIT);
     buffer += "asn,prefix,as_path\n";
+    std::vector<std::string> prefixFragments(graph.prefixCount());
+    for (PrefixId prefixId = 0; prefixId < graph.prefixCount(); ++prefixId) {
+        std::string fragment = ",";
+        fragment += graph.getPrefix(prefixId);
+        fragment += ",\"(";
+        prefixFragments[static_cast<std::size_t>(prefixId)] = std::move(fragment);
+    }
 
-    for (int nodeId : simulation.sortedAsnIndices) {
-        for (const PrefixId prefixId : simulation.sortedPrefixIds) {
-            const PrefixResult& result = simulation.prefixResults[static_cast<std::size_t>(prefixId)];
-            const FastRoute& route = result.routes[static_cast<std::size_t>(nodeId)];
-            if (!route.valid) {
-                continue;
+    const unsigned int workerCount = std::min<unsigned int>(
+        MAX_CSV_WORKERS,
+        std::max(1u, std::thread::hardware_concurrency() == 0 ? 1u : std::thread::hardware_concurrency())
+    );
+    if (workerCount < 2 || simulation.nodeOrderByAsn.size() < 1024) {
+        buffer += buildFastCSVChunk(graph, simulation, prefixFragments, 0, simulation.nodeOrderByAsn.size());
+    } else {
+        const std::size_t chunkSize = (simulation.nodeOrderByAsn.size() + workerCount - 1) / workerCount;
+        std::vector<std::string> chunks(workerCount);
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount - 1);
+
+        for (unsigned int worker = 1; worker < workerCount; ++worker) {
+            const std::size_t begin = worker * chunkSize;
+            const std::size_t end = std::min(simulation.nodeOrderByAsn.size(), begin + chunkSize);
+            if (begin >= end) {
+                break;
             }
+            workers.emplace_back([&, worker, begin, end]() {
+                chunks[worker] = buildFastCSVChunk(graph, simulation, prefixFragments, begin, end);
+            });
+        }
 
-            appendInt(buffer, simulation.nodeAsns[static_cast<std::size_t>(nodeId)]);
-            buffer += ",";
-            buffer += graph.getPrefix(prefixId);
-            buffer += ",\"(";
+        chunks[0] = buildFastCSVChunk(
+            graph,
+            simulation,
+            prefixFragments,
+            0,
+            std::min(simulation.nodeOrderByAsn.size(), chunkSize)
+        );
+        for (auto& worker : workers) {
+            worker.join();
+        }
 
-            bool first = true;
-            for (int cursor = route.pathHead; cursor != -1; cursor = result.pathLinks[static_cast<std::size_t>(cursor)].prev) {
-                if (!first) {
-                    buffer += ", ";
-                }
-                first = false;
-                appendInt(buffer, result.pathLinks[static_cast<std::size_t>(cursor)].asn);
-            }
-
-            if (route.pathLength == 1) {
-                buffer += ",";
-            }
-            buffer += ")\"\n";
-
+        for (std::string& chunk : chunks) {
+            buffer += chunk;
             if (buffer.size() >= OUTPUT_BUFFER_LIMIT) {
                 flushBuffer(out, buffer);
             }
@@ -562,6 +656,7 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
     if (!buffer.empty()) {
         flushBuffer(out, buffer);
     }
+    printTiming("fast_write_csv", std::chrono::steady_clock::now() - csvStart);
 }
 
 }

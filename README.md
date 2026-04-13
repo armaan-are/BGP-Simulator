@@ -21,6 +21,8 @@ make release
 This uses:
 
 - `-O3` for aggressive compiler optimization
+- `-flto` for whole-program optimization at link time
+- `-fno-rtti` because the simulator no longer relies on RTTI in the release path
 - `-DNDEBUG` to remove debug-only overhead
 
 Useful build commands:
@@ -158,6 +160,8 @@ This section documents the speed-focused design choices in the code, in line wit
 The fast build uses:
 
 - `-O3`
+- `-flto`
+- `-fno-rtti`
 - `-DNDEBUG`
 
 This matters because the compiler can inline more code, simplify branches, and remove debug-related overhead. For performance testing, this is the build that should be used.
@@ -237,6 +241,68 @@ Why this is faster:
 - large datasets can use both allowed CPUs
 - output generation and route computation finish sooner
 - the code stays within the assignment’s stated CPU limit
+
+### 8. Faster dataset ingestion
+
+The announcement and ROV loaders now use direct token scanning plus `std::from_chars` instead of `stringstream` and `stoi`.
+
+Why this is faster:
+
+- fewer temporary allocations during parsing
+- no locale-heavy stream formatting work
+- lower overhead on large input files
+
+### 9. Deduplicated graph adjacency lists
+
+After the graph is built, each AS deduplicates its provider, customer, and peer lists once.
+
+Why this is faster:
+
+- later propagation does not waste time on repeated duplicate edges
+- cycle detection and traversal touch fewer adjacency entries
+- the graph structure stays cleaner for debugging and output generation
+
+### 10. Faster ROV detection and leaner fast-path setup
+
+The dense simulator now checks a stored `AS::rovEnabled` flag instead of using `dynamic_cast`, and it skips a few precomputed arrays that were not needed by the final output path.
+
+Why this is faster:
+
+- less work when building the dense simulation model
+- no RTTI/type-check overhead in the hot setup path
+- smaller temporary state during CLI runs
+
+### 11. Precomputed bloom fingerprints for AS-path loop checks
+
+The fast simulator keeps a compact bloom fingerprint on each route and now precomputes the per-AS bloom bits once when building the dense graph.
+
+Why this is faster:
+
+- the hot loop no longer re-hashes the same ASN for every candidate route
+- most loop checks are rejected with a few bit tests
+- exact path walks only happen on bloom-filter hits
+
+### 12. Seed-aware prefix setup and larger path-link reservation
+
+The fast simulator no longer rescans every AS to rediscover origin routes for each prefix. It builds a small seed list per prefix once, then starts each prefix from that list. It also reserves more `PathLink` capacity up front for the three propagation phases.
+
+Why this is faster:
+
+- less repeated route lookup work at prefix start
+- lower allocation pressure in per-prefix path storage
+- better fit for the benchmark shape, where the number of prefixes is tiny and the graph is large
+
+### 13. Removed redundant AS-path loop checks from the specialized fast engine
+
+The CLI fast path already operates on a provider/customer DAG after cycle detection and models peers as exactly one propagation hop before the downward pass. Under those constraints, it cannot synthesize an AS-path loop, so it no longer spends time checking for one in the dense simulator.
+
+Why this is faster:
+
+- removes exact path walks from the hot route-selection loops
+- eliminates the bloom-filter bookkeeping that only existed to support those checks
+- shrinks the fast-route state that gets copied during peer-phase snapshots
+
+This optimization is limited to the specialized CLI fast path in `runFast`. The general BGP policy path still keeps explicit AS-path loop rejection, which is what the correctness tests exercise directly.
 
 ### 8. Buffered CSV writing
 

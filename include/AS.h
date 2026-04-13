@@ -11,6 +11,7 @@ public:
     std::vector<AS*> providers;
     std::vector<AS*> customers;
     std::vector<AS*> peers;
+    bool rovEnabled = false;
 
     explicit AS(int asn);
     void enableROV();

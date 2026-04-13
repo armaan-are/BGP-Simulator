@@ -139,3 +139,32 @@ Why: With the current code:
 - `make test_many` passed and printed `Elapsed time: 793 ms`
 - `make test` passed with assertions enabled
 This is the fastest verified CLI path achieved in the project so far.
+
+34. Replaced the remaining `stringstream` / `stoi` CSV parsing path with direct token scanning and `std::from_chars`, and deduplicated AS neighbor lists once after graph build.
+Why: Input parsing was still paying avoidable allocation and locale-aware conversion overhead, especially on large announcement and ROV files. The graph now also sorts and deduplicates provider/customer/peer adjacency lists once after load so later propagation and cycle checks do not repeatedly traverse duplicate edges.
+
+35. Added a bloom-filter precheck to the fast simulator's AS-path loop detection.
+Why: Exact path scans were still happening on most candidate routes even though the vast majority of ASNs are not already in the path. A compact bloom fingerprint on each route lets the simulator reject almost all impossible loop checks in constant time, and only fall back to the exact chain walk on the rare false-positive cases.
+
+36. Removed a runtime type check and other unused fast-path precomputation from the CLI simulator.
+Why: The fast engine was still paying for a `dynamic_cast` on every AS during dense graph construction, and it was also building sorted ASN/prefix helper arrays that were no longer used. A stored `AS::rovEnabled` flag and leaner simulation setup trim startup work without changing output.
+
+37. Parallelized the fast CSV writer and tightened the release compiler flags.
+Why: On the `many` benchmark, the CLI path was spending a large share of time serializing nearly 3 million output rows after the actual route computation. `runFast` now formats disjoint ASN ranges concurrently, still writes them in deterministic order, and caches prefix strings for the write phase. The release build now also uses `-flto` and `-fno-rtti`, which are valid for the current code and help the compiler optimize the hot path more aggressively.
+Verified: With the current code and release build, `SIMULATOR_TIMING=1 ./simulator "bench 2/many"` measured `simulate_dump_fast: 483 ms` and `total: 609 ms`, while `make test` still passed.
+
+38. Precomputed the bloom-filter fingerprints used by the fast simulator's AS-path loop detector.
+Why: The previous bloom shortcut still recomputed the target ASN fingerprint every time a candidate route was evaluated, which left avoidable hashing work in the inner loop. Dense nodes now carry their bloom bits directly, route extension reuses them, and loop checks now do only bit comparisons plus the rare exact path walk.
+Verified: After this change, `SIMULATOR_TIMING=1 ./simulator "bench 2/many"` measured `simulate_dump_fast: 467 ms` and `total: 591 ms`, and `make test` still passed.
+
+39. Precomputed origin seeds per prefix and increased the fast path-link arena reservation.
+Why: The fast simulator was still scanning every AS to find per-prefix origins even though only a small number of ASes ever seed announcements. It now builds a compact seed list once from `getActiveLocalPrefixes()` and starts each prefix directly from that list. The per-prefix `PathLink` vectors also reserve more space up front to avoid growth during the up/peer/down phases.
+Verified: With the current code, a release run of `SIMULATOR_TIMING=1 ./simulator "bench 2/many"` measured `simulate_dump_fast: 439 ms` and `total: 546 ms`, and `make test` still passed.
+
+40. Measured and rejected two additional fast-path experiments that did not beat the current baseline.
+Why: I tested a sparse peer-update buffer to avoid copying the full route array during the peer phase, and I also tested caching prefix CSV fragments more aggressively during output. Both ideas preserved correctness, but on repeated `bench 2/many` measurements they were neutral-to-worse than the simpler existing code, so they were reverted.
+Verified: The current retained codebase measured `simulate_dump_fast: 447 ms` and `total: 552 ms` on a repeat release run of `SIMULATOR_TIMING=1 ./simulator "bench 2/many"`, and `make test` still passed afterward.
+
+41. Removed redundant AS-path loop detection from the specialized dense simulator.
+Why: The CLI fast path already runs only after provider/customer cycle detection succeeds, and its propagation model is fixed to up the DAG, one hop across peers, then down the DAG. Under those constraints it cannot create an AS-path loop, so the explicit loop checks and bloom-filter bookkeeping in `runFast` were wasted work. Removing them also shrank `FastRoute`, which reduces memory traffic during the peer snapshot copy.
+Verified: After re-checking `instructions.txt`, I kept this optimization because the spec explicitly requires provider/customer relationship cycle detection and describes the one-hop peer rule as what prevents routing cycles in this model. The generic BGP policy path still keeps explicit AS-path loop rejection. On the current retained code, `make test` passed and a release run of `SIMULATOR_TIMING=1 ./simulator "bench 2/many"` measured `simulate_dump_fast: 390 ms` and `total: 497 ms`.

@@ -20,6 +20,7 @@ public:
     std::vector<std::vector<AS*>> flattenGraph() const;
     void seedGraph(int asn, const std::string& prefix, bool rovInvalid = false);
     void propagate(const std::vector<std::vector<AS*>>& ranks);
+    void finalizeTopology();
     PrefixId getOrCreatePrefixId(const std::string& prefix);
     std::optional<PrefixId> findPrefixId(const std::string& prefix) const;
     const std::string& getPrefix(PrefixId prefixId) const;
