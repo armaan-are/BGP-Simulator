@@ -316,6 +316,10 @@ Why this is faster:
 
 The specialized CLI fast path also preallocates the output file size before streaming the CSV. That removes most of the first-run penalty from creating a brand-new large output file, so the first run and later runs stay much closer together.
 
+It also writes each completed worker chunk directly to the output file instead of copying the whole generated CSV through an extra aggregation buffer first.
+
+The current fast path goes one step further on large runs: it computes exact byte ranges, memory-maps the preallocated output file, and has workers serialize directly into their assigned slices. The dense simulator also stores temporary dense indices directly on each `AS`, which trims setup work before propagation starts.
+
 ### 9. Dense-prefix scan optimization for small prefix counts
 
 When the number of prefixes is small enough, the CSV dump uses a dense scan path.

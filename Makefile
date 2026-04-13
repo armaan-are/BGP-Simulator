@@ -3,7 +3,7 @@ CXX = g++
 
 # Flags
 DEBUG_CXXFLAGS = -std=c++23 -Wall -g -Iinclude
-RELEASE_CXXFLAGS = -std=c++23 -Wall -O3 -flto -fno-rtti -DNDEBUG -Iinclude
+RELEASE_CXXFLAGS = -std=c++23 -Wall -O3 -ffast-math -march=native -mtune=native -flto -fno-rtti -DNDEBUG -Iinclude
 CXXFLAGS ?= $(RELEASE_CXXFLAGS)
 TEST_CXXFLAGS ?= $(DEBUG_CXXFLAGS)
 

@@ -7,6 +7,7 @@
 class AS {
 public:
     int asn;
+    int denseIndex = -1;
 
     std::vector<AS*> providers;
     std::vector<AS*> customers;

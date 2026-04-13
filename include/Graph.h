@@ -9,6 +9,8 @@
 
 class Graph {
 public:
+    Graph();
+
     std::unordered_map<int, std::unique_ptr<AS>> nodes;
 
     AS* getOrCreateAS(int asn);
@@ -28,6 +30,7 @@ public:
     void reservePolicyStorage();
 
 private:
+    std::vector<AS*> directAsnIndex;
     std::unordered_map<std::string, PrefixId> prefixToId;
     std::vector<std::string> idToPrefix;
 };

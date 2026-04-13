@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <cstdlib>
 #include <cerrno>
+#include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -14,7 +15,7 @@
 #include <unordered_map>
 #include <vector>
 #include <fcntl.h>
-#include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "Parser.h"
@@ -36,7 +37,7 @@ struct DenseNode {
 };
 
 struct PathLink {
-    int asn = 0;
+    int nodeId = 0;
     int prev = -1;
 };
 
@@ -44,6 +45,7 @@ struct FastRoute {
     int pathHead = -1;
     int nextHopAsn = 0;
     int pathLength = 0;
+    int pathTextLength = 0;
     Relationship relationship = Relationship::PROVIDER;
     bool rovInvalid = false;
     bool valid = false;
@@ -75,18 +77,31 @@ struct FastSimulation {
     std::vector<PrefixResult> prefixResults;
 };
 
+std::size_t countIntChars(int value);
+
 class OutputWriter {
 public:
     OutputWriter(const std::string& filename, std::uint64_t reservedBytes)
-        : fd_(::open(filename.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)) {
+        : fd_(::open(filename.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644)),
+          reservedBytes_(reservedBytes) {
         if (fd_ == -1) {
             throw std::runtime_error("Failed to open output file: " + filename);
         }
 
         reserveFileSpace(reservedBytes);
+        if (reservedBytes > 0) {
+            data_ = static_cast<char*>(::mmap(nullptr, static_cast<std::size_t>(reservedBytes), PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0));
+            if (data_ == MAP_FAILED) {
+                data_ = nullptr;
+                throw std::runtime_error("Failed to map output file");
+            }
+        }
     }
 
     ~OutputWriter() {
+        if (data_ != nullptr) {
+            ::munmap(data_, static_cast<std::size_t>(reservedBytes_));
+        }
         if (fd_ != -1) {
             ::close(fd_);
         }
@@ -95,28 +110,28 @@ public:
     OutputWriter(const OutputWriter&) = delete;
     OutputWriter& operator=(const OutputWriter&) = delete;
 
-    void write(const std::string& buffer) {
-        const char* data = buffer.data();
-        std::size_t remaining = buffer.size();
+    [[nodiscard]] char* data() {
+        return data_;
+    }
 
-        while (remaining > 0) {
-            const ssize_t written = ::write(fd_, data, remaining);
-            if (written == -1) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                throw std::runtime_error("Failed to write CSV output");
-            }
-
-            data += written;
-            remaining -= static_cast<std::size_t>(written);
-            bytesWritten_ += static_cast<std::uint64_t>(written);
+    void advance(std::uint64_t bytes) {
+        bytesWritten_ += bytes;
+        if (bytesWritten_ > reservedBytes_) {
+            throw std::runtime_error("CSV output exceeded reserved file size");
         }
     }
 
     void finalize() {
         if (fd_ == -1) {
             return;
+        }
+
+        if (data_ != nullptr) {
+            if (::munmap(data_, static_cast<std::size_t>(reservedBytes_)) == -1) {
+                data_ = nullptr;
+                throw std::runtime_error("Failed to unmap output file");
+            }
+            data_ = nullptr;
         }
 
         if (::ftruncate(fd_, static_cast<off_t>(bytesWritten_)) == -1) {
@@ -154,6 +169,8 @@ private:
     }
 
     int fd_ = -1;
+    char* data_ = nullptr;
+    std::uint64_t reservedBytes_ = 0;
     std::uint64_t bytesWritten_ = 0;
 };
 
@@ -189,14 +206,16 @@ void printTiming(const char* label, std::chrono::steady_clock::duration duration
     std::cerr << "[timing] " << label << ": " << milliseconds << " ms\n";
 }
 
-int appendPath(std::vector<PathLink>& pathLinks, int asn, int prev) {
-    pathLinks.push_back({asn, prev});
+int appendPath(std::vector<PathLink>& pathLinks, int nodeId, int prev) {
+    pathLinks.push_back({nodeId, prev});
     return static_cast<int>(pathLinks.size() - 1);
 }
 
 FastRoute materializeRoute(
+    int receiverNodeId,
     const DenseNode& receiver,
     const RouteCandidate& candidate,
+    const std::vector<std::size_t>& nodeAsnTextLengths,
     std::vector<PathLink>& pathLinks
 ) {
     FastRoute extended;
@@ -205,7 +224,10 @@ FastRoute materializeRoute(
     extended.pathLength = candidate.pathLength;
     extended.nextHopAsn = candidate.nextHopAsn;
     extended.rovInvalid = candidate.baseRoute->rovInvalid;
-    extended.pathHead = appendPath(pathLinks, receiver.asn, candidate.baseRoute->pathHead);
+    extended.pathHead = appendPath(pathLinks, receiverNodeId, candidate.baseRoute->pathHead);
+    extended.pathTextLength = static_cast<int>(nodeAsnTextLengths[static_cast<std::size_t>(receiverNodeId)] + 2
+        + candidate.baseRoute->pathTextLength
+        - (candidate.baseRoute->pathLength == 1 ? 1 : 0));
     return extended;
 }
 
@@ -215,13 +237,8 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
     nodePtrs.reserve(graph.nodes.size());
     for (const auto& [asn, node] : graph.nodes) {
         (void)asn;
+        node->denseIndex = static_cast<int>(nodePtrs.size());
         nodePtrs.push_back(node.get());
-    }
-
-    std::unordered_map<const AS*, int> nodeIndex;
-    nodeIndex.reserve(nodePtrs.size());
-    for (std::size_t i = 0; i < nodePtrs.size(); ++i) {
-        nodeIndex.emplace(nodePtrs[i], static_cast<int>(i));
     }
 
     std::vector<DenseNode> denseNodes(nodePtrs.size());
@@ -235,13 +252,13 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
         dense.peers.reserve(node->peers.size());
 
         for (const AS* provider : node->providers) {
-            dense.providers.push_back(nodeIndex.at(provider));
+            dense.providers.push_back(provider->denseIndex);
         }
         for (const AS* customer : node->customers) {
-            dense.customers.push_back(nodeIndex.at(customer));
+            dense.customers.push_back(customer->denseIndex);
         }
         for (const AS* peer : node->peers) {
-            dense.peers.push_back(nodeIndex.at(peer));
+            dense.peers.push_back(peer->denseIndex);
         }
     }
 
@@ -251,7 +268,7 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
         std::vector<int> denseRank;
         denseRank.reserve(rank.size());
         for (const AS* node : rank) {
-            denseRank.push_back(nodeIndex.at(node));
+            denseRank.push_back(node->denseIndex);
         }
         denseRanks.push_back(std::move(denseRank));
     }
@@ -273,8 +290,10 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
 
     FastSimulation simulation;
     simulation.nodeAsns.resize(denseNodes.size());
+    std::vector<std::size_t> nodeAsnTextLengths(denseNodes.size());
     for (std::size_t i = 0; i < denseNodes.size(); ++i) {
         simulation.nodeAsns[i] = denseNodes[i].asn;
+        nodeAsnTextLengths[i] = countIntChars(denseNodes[i].asn);
     }
     simulation.prefixResults.resize(graph.prefixCount());
     for (PrefixResult& result : simulation.prefixResults) {
@@ -299,9 +318,10 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                 route.valid = true;
                 route.relationship = Relationship::ORIGIN;
                 route.pathLength = 1;
+                route.pathTextLength = static_cast<int>(nodeAsnTextLengths[static_cast<std::size_t>(seedRoute.nodeId)] + 1);
                 route.nextHopAsn = denseNodes[static_cast<std::size_t>(seedRoute.nodeId)].asn;
                 route.rovInvalid = seedRoute.rovInvalid;
-                route.pathHead = appendPath(result.pathLinks, denseNodes[static_cast<std::size_t>(seedRoute.nodeId)].asn, -1);
+                route.pathHead = appendPath(result.pathLinks, seedRoute.nodeId, -1);
                 result.routes[static_cast<std::size_t>(seedRoute.nodeId)] = route;
             }
 
@@ -342,9 +362,11 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                     }
 
                     if (bestCandidate.valid()) {
-                        result.routes[static_cast<std::size_t>(nodeId)] = materializeRoute(
+                result.routes[static_cast<std::size_t>(nodeId)] = materializeRoute(
+                            nodeId,
                             denseNodes[static_cast<std::size_t>(nodeId)],
                             bestCandidate,
+                            nodeAsnTextLengths,
                             result.pathLinks
                         );
                     }
@@ -387,7 +409,13 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                 }
 
                 if (bestCandidate.valid()) {
-                    result.routes[nodeId] = materializeRoute(denseNodes[nodeId], bestCandidate, result.pathLinks);
+                    result.routes[nodeId] = materializeRoute(
+                        static_cast<int>(nodeId),
+                        denseNodes[nodeId],
+                        bestCandidate,
+                        nodeAsnTextLengths,
+                        result.pathLinks
+                    );
                 }
             }
 
@@ -425,8 +453,10 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
 
                     if (bestCandidate.valid()) {
                         result.routes[static_cast<std::size_t>(nodeId)] = materializeRoute(
+                            nodeId,
                             denseNodes[static_cast<std::size_t>(nodeId)],
                             bestCandidate,
+                            nodeAsnTextLengths,
                             result.pathLinks
                         );
                     }
@@ -491,11 +521,6 @@ void flushBuffer(std::ofstream& out, std::string& buffer) {
     buffer.clear();
 }
 
-void flushBuffer(OutputWriter& out, std::string& buffer) {
-    out.write(buffer);
-    buffer.clear();
-}
-
 std::size_t countIntChars(int value) {
     std::size_t digits = value <= 0 ? 1 : 0;
     while (value != 0) {
@@ -524,35 +549,53 @@ std::uint64_t estimateFastCSVSize(
 
             totalBytes += asnFragments[nodeId].size();
             totalBytes += prefixFragmentSize;
+            totalBytes += static_cast<std::uint64_t>(route.pathTextLength);
             totalBytes += 3;
-
-            bool first = true;
-            for (int cursor = route.pathHead; cursor != -1; cursor = result.pathLinks[static_cast<std::size_t>(cursor)].prev) {
-                if (!first) {
-                    totalBytes += 2;
-                }
-                first = false;
-                totalBytes += countIntChars(result.pathLinks[static_cast<std::size_t>(cursor)].asn);
-            }
-
-            if (route.pathLength == 1) {
-                ++totalBytes;
-            }
         }
     }
 
     return totalBytes;
 }
 
-std::string buildFastCSVChunk(
+std::uint64_t estimateFastCSVRangeSize(
     const FastSimulation& simulation,
     const std::vector<std::string>& asnFragments,
     const std::vector<std::string>& prefixFragments,
     std::size_t begin,
     std::size_t end
 ) {
-    std::string buffer;
-    buffer.reserve(OUTPUT_BUFFER_LIMIT);
+    std::uint64_t totalBytes = 0;
+
+    for (std::size_t prefixIndex = begin; prefixIndex < end; ++prefixIndex) {
+        const PrefixResult& result = simulation.prefixResults[prefixIndex];
+        const std::size_t prefixFragmentSize = prefixFragments[prefixIndex].size();
+
+        for (std::size_t nodeId = 0; nodeId < result.routes.size(); ++nodeId) {
+            const FastRoute& route = result.routes[nodeId];
+            if (!route.valid) {
+                continue;
+            }
+
+            totalBytes += asnFragments[nodeId].size();
+            totalBytes += prefixFragmentSize;
+            totalBytes += static_cast<std::uint64_t>(route.pathTextLength);
+            totalBytes += 3;
+        }
+    }
+
+    return totalBytes;
+}
+
+std::uint64_t writeFastCSVRange(
+    const FastSimulation& simulation,
+    const std::vector<std::string>& asnFragments,
+    const std::vector<std::string>& prefixFragments,
+    const std::vector<std::string>& pathAsnFragments,
+    char* destination,
+    std::size_t begin,
+    std::size_t end
+) {
+    char* writeCursor = destination;
 
     for (std::size_t prefixIndex = begin; prefixIndex < end; ++prefixIndex) {
         const PrefixResult& result = simulation.prefixResults[prefixIndex];
@@ -564,26 +607,34 @@ std::string buildFastCSVChunk(
                 continue;
             }
 
-            buffer += asnFragments[nodeId];
-            buffer += prefixFragment;
+            std::memcpy(writeCursor, asnFragments[nodeId].data(), asnFragments[nodeId].size());
+            writeCursor += asnFragments[nodeId].size();
+            std::memcpy(writeCursor, prefixFragment.data(), prefixFragment.size());
+            writeCursor += prefixFragment.size();
 
             bool first = true;
-            for (int cursor = route.pathHead; cursor != -1; cursor = result.pathLinks[static_cast<std::size_t>(cursor)].prev) {
+            for (int pathCursor = route.pathHead; pathCursor != -1; pathCursor = result.pathLinks[static_cast<std::size_t>(pathCursor)].prev) {
                 if (!first) {
-                    buffer += ", ";
+                    std::memcpy(writeCursor, ", ", 2);
+                    writeCursor += 2;
                 }
                 first = false;
-                appendInt(buffer, result.pathLinks[static_cast<std::size_t>(cursor)].asn);
+                const std::string& asnText = pathAsnFragments[static_cast<std::size_t>(
+                    result.pathLinks[static_cast<std::size_t>(pathCursor)].nodeId
+                )];
+                std::memcpy(writeCursor, asnText.data(), asnText.size());
+                writeCursor += asnText.size();
             }
 
             if (route.pathLength == 1) {
-                buffer += ",";
+                *writeCursor++ = ',';
             }
-            buffer += ")\"\n";
+            std::memcpy(writeCursor, ")\"\n", 3);
+            writeCursor += 3;
         }
     }
 
-    return buffer;
+    return static_cast<std::uint64_t>(writeCursor - destination);
 }
 
 std::string buildCSVChunk(const Graph& graph, const std::vector<int>& asns, std::size_t begin, std::size_t end) {
@@ -725,10 +776,12 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
 
     const auto csvStart = std::chrono::steady_clock::now();
     std::vector<std::string> asnFragments(simulation.nodeAsns.size());
+    std::vector<std::string> pathAsnFragments(simulation.nodeAsns.size());
     for (std::size_t nodeId = 0; nodeId < simulation.nodeAsns.size(); ++nodeId) {
         std::string fragment;
         fragment.reserve(16);
         appendInt(fragment, simulation.nodeAsns[nodeId]);
+        pathAsnFragments[nodeId] = fragment;
         fragment += ",";
         asnFragments[nodeId] = std::move(fragment);
     }
@@ -740,23 +793,50 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
         prefixFragments[static_cast<std::size_t>(prefixId)] = std::move(fragment);
     }
 
-    OutputWriter out(filename, estimateFastCSVSize(simulation, asnFragments, prefixFragments));
-
-    std::string buffer;
-    buffer.reserve(OUTPUT_BUFFER_LIMIT);
-    buffer += "asn,prefix,as_path\n";
+    const std::string header = "asn,prefix,as_path\n";
+    const std::uint64_t totalBytes = estimateFastCSVSize(simulation, asnFragments, prefixFragments);
+    OutputWriter out(filename, totalBytes);
+    char* output = out.data();
+    std::memcpy(output, header.data(), header.size());
+    out.advance(static_cast<std::uint64_t>(header.size()));
 
     const unsigned int workerCount = std::min<unsigned int>(
         MAX_CSV_WORKERS,
         std::max(1u, std::thread::hardware_concurrency() == 0 ? 1u : std::thread::hardware_concurrency())
     );
     if (workerCount < 2 || graph.prefixCount() < 2) {
-        buffer += buildFastCSVChunk(simulation, asnFragments, prefixFragments, 0, graph.prefixCount());
+        const std::uint64_t bytesWritten = writeFastCSVRange(
+            simulation,
+            asnFragments,
+            prefixFragments,
+            pathAsnFragments,
+            output + header.size(),
+            0,
+            graph.prefixCount()
+        );
+        out.advance(bytesWritten);
     } else {
         const std::size_t chunkSize = (graph.prefixCount() + workerCount - 1) / workerCount;
-        std::vector<std::string> chunks(workerCount);
+        std::vector<std::uint64_t> chunkSizes(workerCount, 0);
+        std::vector<std::uint64_t> chunkOffsets(workerCount, 0);
+        std::vector<std::uint64_t> bytesWritten(workerCount, 0);
         std::vector<std::thread> workers;
         workers.reserve(workerCount - 1);
+
+        for (unsigned int worker = 0; worker < workerCount; ++worker) {
+            const std::size_t begin = worker * chunkSize;
+            const std::size_t end = std::min(graph.prefixCount(), begin + chunkSize);
+            if (begin >= end) {
+                break;
+            }
+            chunkSizes[worker] = estimateFastCSVRangeSize(simulation, asnFragments, prefixFragments, begin, end);
+        }
+
+        std::uint64_t nextOffset = static_cast<std::uint64_t>(header.size());
+        for (unsigned int worker = 0; worker < workerCount; ++worker) {
+            chunkOffsets[worker] = nextOffset;
+            nextOffset += chunkSizes[worker];
+        }
 
         for (unsigned int worker = 1; worker < workerCount; ++worker) {
             const std::size_t begin = worker * chunkSize;
@@ -765,25 +845,37 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
                 break;
             }
             workers.emplace_back([&, worker, begin, end]() {
-                chunks[worker] = buildFastCSVChunk(simulation, asnFragments, prefixFragments, begin, end);
+                bytesWritten[worker] = writeFastCSVRange(
+                    simulation,
+                    asnFragments,
+                    prefixFragments,
+                    pathAsnFragments,
+                    output + chunkOffsets[worker],
+                    begin,
+                    end
+                );
             });
         }
 
-        chunks[0] = buildFastCSVChunk(simulation, asnFragments, prefixFragments, 0, std::min(graph.prefixCount(), chunkSize));
+        bytesWritten[0] = writeFastCSVRange(
+            simulation,
+            asnFragments,
+            prefixFragments,
+            pathAsnFragments,
+            output + chunkOffsets[0],
+            0,
+            std::min(graph.prefixCount(), chunkSize)
+        );
         for (auto& worker : workers) {
             worker.join();
         }
 
-        for (std::string& chunk : chunks) {
-            buffer += chunk;
-            if (buffer.size() >= OUTPUT_BUFFER_LIMIT) {
-                flushBuffer(out, buffer);
+        for (unsigned int worker = 0; worker < workerCount; ++worker) {
+            if (bytesWritten[worker] != chunkSizes[worker]) {
+                throw std::runtime_error("Fast CSV size estimate mismatch");
             }
+            out.advance(bytesWritten[worker]);
         }
-    }
-
-    if (!buffer.empty()) {
-        flushBuffer(out, buffer);
     }
     out.finalize();
     printTiming("fast_write_csv", std::chrono::steady_clock::now() - csvStart);

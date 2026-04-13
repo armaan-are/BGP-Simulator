@@ -56,10 +56,29 @@ void parallelForNodes(const NodePtrCollection& nodes, Func&& func) {
 }
 }
 
+Graph::Graph() {
+    nodes.reserve(131072);
+    directAsnIndex.resize(300000, nullptr);
+    prefixToId.reserve(64);
+    idToPrefix.reserve(64);
+}
+
 AS* Graph::getOrCreateAS(int asn) {
+    if (asn >= 0) {
+        const std::size_t index = static_cast<std::size_t>(asn);
+        if (index >= directAsnIndex.size()) {
+            directAsnIndex.resize(std::max(directAsnIndex.size() * 2, index + 1), nullptr);
+        } else if (directAsnIndex[index] != nullptr) {
+            return directAsnIndex[index];
+        }
+    }
+
     auto [it, inserted] = nodes.try_emplace(asn, nullptr);
     if (inserted) {
         it->second = std::make_unique<AS>(asn);
+    }
+    if (asn >= 0) {
+        directAsnIndex[static_cast<std::size_t>(asn)] = it->second.get();
     }
     return it->second.get();
 }

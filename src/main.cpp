@@ -83,27 +83,32 @@ int main(int argc, char* argv[]) {
         return (argc < 2 || argc > 5) ? EXIT_USAGE_ERROR : EXIT_PARSE_ERROR;
     }
 
-    const auto cycleStart = std::chrono::steady_clock::now();
-    if (graph.hasCycle()) {
+    try {
+        const auto cycleStart = std::chrono::steady_clock::now();
+        if (graph.hasCycle()) {
+            printTiming("cycle_check", std::chrono::steady_clock::now() - cycleStart);
+            std::cerr << "Error: provider/customer cycle detected\n";
+            return EXIT_HIERARCHY_CYCLE;
+        }
         printTiming("cycle_check", std::chrono::steady_clock::now() - cycleStart);
-        std::cerr << "Error: provider/customer cycle detected\n";
-        return EXIT_HIERARCHY_CYCLE;
+
+        std::cout << "Graph built successfully!\n\n";
+        printGraphSummary(graph);
+
+        const auto flattenStart = std::chrono::steady_clock::now();
+        auto ranks = graph.flattenGraph();
+        printTiming("flatten_graph", std::chrono::steady_clock::now() - flattenStart);
+
+        const auto simulateDumpStart = std::chrono::steady_clock::now();
+        Simulator::runFast(graph, ranks, outputFile);
+        printTiming("simulate_dump_fast", std::chrono::steady_clock::now() - simulateDumpStart);
+        const auto totalDuration = std::chrono::steady_clock::now() - totalStart;
+        printTiming("total", totalDuration);
+        printElapsedTime(totalDuration);
+    } catch (const std::exception& ex) {
+        std::cerr << ex.what() << "\n";
+        return EXIT_PARSE_ERROR;
     }
-    printTiming("cycle_check", std::chrono::steady_clock::now() - cycleStart);
-
-    std::cout << "Graph built successfully!\n\n";
-    printGraphSummary(graph);
-
-    const auto flattenStart = std::chrono::steady_clock::now();
-    auto ranks = graph.flattenGraph();
-    printTiming("flatten_graph", std::chrono::steady_clock::now() - flattenStart);
-
-    const auto simulateDumpStart = std::chrono::steady_clock::now();
-    Simulator::runFast(graph, ranks, outputFile);
-    printTiming("simulate_dump_fast", std::chrono::steady_clock::now() - simulateDumpStart);
-    const auto totalDuration = std::chrono::steady_clock::now() - totalStart;
-    printTiming("total", totalDuration);
-    printElapsedTime(totalDuration);
 
     return 0;
 }

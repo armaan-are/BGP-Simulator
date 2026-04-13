@@ -1,7 +1,11 @@
 #include "Parser.h"
 #include <charconv>
-#include <fstream>
+#include <cstring>
+#include <fcntl.h>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 bool parseIntToken(const char*& current, const char* end, int& value) {
@@ -22,9 +26,7 @@ bool parseIntToken(const char*& current, const char* end, int& value) {
     return ec == std::errc() && ptr == current;
 }
 
-bool parseRelationLine(const std::string& line, int& as1, int& as2, int& relationship) {
-    const char* current = line.data();
-    const char* end = current + line.size();
+bool parseRelationLine(const char* current, const char* end, int& as1, int& as2, int& relationship) {
 
     if (!parseIntToken(current, end, as1)) {
         return false;
@@ -53,25 +55,79 @@ bool parseRelationLine(const std::string& line, int& as1, int& as2, int& relatio
     }
     return true;
 }
+
+class MappedFile {
+public:
+    explicit MappedFile(const std::string& filename) : fd_(::open(filename.c_str(), O_RDONLY)) {
+        if (fd_ == -1) {
+            throw std::runtime_error("Failed to open input file: " + filename);
+        }
+        if (::fstat(fd_, &stat_) == -1) {
+            throw std::runtime_error("Failed to stat input file: " + filename);
+        }
+        if (stat_.st_size == 0) {
+            return;
+        }
+
+        data_ = static_cast<const char*>(::mmap(nullptr, static_cast<std::size_t>(stat_.st_size), PROT_READ, MAP_PRIVATE, fd_, 0));
+        if (data_ == MAP_FAILED) {
+            data_ = nullptr;
+            throw std::runtime_error("Failed to map input file: " + filename);
+        }
+    }
+
+    ~MappedFile() {
+        if (data_ != nullptr) {
+            ::munmap(const_cast<char*>(data_), static_cast<std::size_t>(stat_.st_size));
+        }
+        if (fd_ != -1) {
+            ::close(fd_);
+        }
+    }
+
+    [[nodiscard]] const char* data() const {
+        return data_;
+    }
+
+    [[nodiscard]] std::size_t size() const {
+        return static_cast<std::size_t>(stat_.st_size);
+    }
+
+private:
+    int fd_ = -1;
+    struct stat stat_{};
+    const char* data_ = nullptr;
+};
 }
 
 void Parser::parseFile(const std::string& filename, Graph& graph) {
-    std::ifstream file(filename);
-    if (!file.is_open()) {
-        throw std::runtime_error("Failed to open input file: " + filename);
-    }
-
-    std::string line;
+    const MappedFile file(filename);
+    const char* cursor = file.data();
+    const char* end = cursor + file.size();
     std::size_t lineNumber = 0;
 
-    while (getline(file, line)) {
+    while (cursor < end) {
         ++lineNumber;
-        if (line.empty() || line[0] == '#') continue;
+        const char* lineStart = cursor;
+        const void* newlinePtr = std::memchr(cursor, '\n', static_cast<std::size_t>(end - cursor));
+        const char* lineEnd = newlinePtr == nullptr ? end : static_cast<const char*>(newlinePtr);
+        cursor = newlinePtr == nullptr ? end : lineEnd + 1;
+
+        if (lineEnd > lineStart && lineEnd[-1] == '\r') {
+            --lineEnd;
+        }
+
+        while (lineStart < lineEnd && (*lineStart == ' ' || *lineStart == '\t')) {
+            ++lineStart;
+        }
+        if (lineStart == lineEnd || *lineStart == '#') {
+            continue;
+        }
 
         int as1 = 0;
         int as2 = 0;
         int relationship = 0;
-        if (!parseRelationLine(line, as1, as2, relationship)) {
+        if (!parseRelationLine(lineStart, lineEnd, as1, as2, relationship)) {
             throw std::runtime_error(
                 "Malformed relationship line in " + filename + " at line " + std::to_string(lineNumber)
             );
