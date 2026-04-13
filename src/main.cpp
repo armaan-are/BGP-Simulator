@@ -30,6 +30,7 @@ void printElapsedTime(std::chrono::steady_clock::duration duration) {
     const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
     std::cout << "Elapsed time: " << milliseconds << " ms\n";
 }
+
 }
 
 void printGraphSummary(const Graph& graph) {
@@ -91,7 +92,6 @@ int main(int argc, char* argv[]) {
     printTiming("cycle_check", std::chrono::steady_clock::now() - cycleStart);
 
     std::cout << "Graph built successfully!\n\n";
-
     printGraphSummary(graph);
 
     const auto flattenStart = std::chrono::steady_clock::now();
