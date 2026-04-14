@@ -1,12 +1,18 @@
 #include "Graph.h"
+#include "Parser.h"
 #include <algorithm>
+#include <cstdint>
 #include <queue>
 #include <thread>
 #include <vector>
 
 namespace {
 constexpr std::size_t PARALLEL_MIN_WORK_ITEMS = 512;
-constexpr unsigned int MAX_WORKERS = 2;
+
+unsigned int availableWorkerCount() {
+    const unsigned int hardwareThreads = std::thread::hardware_concurrency();
+    return hardwareThreads == 0 ? 1u : hardwareThreads;
+}
 
 template <typename NodePtrCollection, typename Func>
 void parallelForNodes(const NodePtrCollection& nodes, Func&& func) {
@@ -18,9 +24,10 @@ void parallelForNodes(const NodePtrCollection& nodes, Func&& func) {
         return;
     }
 
-    const unsigned int workerCount = std::min<unsigned int>(MAX_WORKERS, std::thread::hardware_concurrency() == 0
-        ? 1
-        : std::thread::hardware_concurrency());
+    const unsigned int workerCount = std::min<unsigned int>(
+        availableWorkerCount(),
+        static_cast<unsigned int>((count + PARALLEL_MIN_WORK_ITEMS - 1) / PARALLEL_MIN_WORK_ITEMS)
+    );
     if (workerCount < 2) {
         for (AS* node : nodes) {
             func(node);
@@ -167,44 +174,145 @@ std::size_t Graph::prefixCount() const {
     return idToPrefix.size();
 }
 
+std::size_t Graph::providerCustomerEdgeCount() const {
+    return providerCustomerEdgeCount_;
+}
+
+std::size_t Graph::peerEdgeCount() const {
+    return peerEdgeCount_;
+}
+
 void Graph::reservePolicyStorage() {
     const std::size_t prefixes = prefixCount();
+    std::vector<AS*> allNodes;
+    allNodes.reserve(nodes.size());
     for (const auto& [asn, node] : nodes) {
         (void)asn;
-        node->policy->reserveForPrefixes(prefixes);
+        allNodes.push_back(node.get());
     }
+
+    parallelForNodes(allNodes, [prefixes](AS* node) {
+        node->policy->reserveForPrefixes(prefixes);
+    });
+}
+
+namespace {
+void sortAndDeduplicateNeighbors(std::vector<AS*>& neighbors) {
+    std::sort(neighbors.begin(), neighbors.end(), [](const AS* left, const AS* right) {
+        return left->asn < right->asn;
+    });
+    neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+}
 }
 
 void Graph::finalizeTopology() {
+    std::vector<AS*> allNodes;
+    allNodes.reserve(nodes.size());
     for (const auto& [asn, node] : nodes) {
         (void)asn;
-        std::sort(node->providers.begin(), node->providers.end(), [](const AS* left, const AS* right) {
-            return left->asn < right->asn;
-        });
-        node->providers.erase(std::unique(node->providers.begin(), node->providers.end()), node->providers.end());
+        allNodes.push_back(node.get());
+    }
 
-        std::sort(node->customers.begin(), node->customers.end(), [](const AS* left, const AS* right) {
-            return left->asn < right->asn;
-        });
-        node->customers.erase(std::unique(node->customers.begin(), node->customers.end()), node->customers.end());
+    parallelForNodes(allNodes, [](AS* node) {
+        sortAndDeduplicateNeighbors(node->providers);
+        sortAndDeduplicateNeighbors(node->customers);
+        sortAndDeduplicateNeighbors(node->peers);
+    });
 
-        std::sort(node->peers.begin(), node->peers.end(), [](const AS* left, const AS* right) {
-            return left->asn < right->asn;
-        });
-        node->peers.erase(std::unique(node->peers.begin(), node->peers.end()), node->peers.end());
+    providerCustomerEdgeCount_ = 0;
+    peerEdgeCount_ = 0;
+    for (AS* node : allNodes) {
+        providerCustomerEdgeCount_ += node->customers.size();
+        peerEdgeCount_ += node->peers.size();
+    }
+    peerEdgeCount_ /= 2;
+}
+
+void Graph::buildFromParsedData(const ParsedGraphData& parsedData) {
+    const std::size_t asnCount = static_cast<std::size_t>(std::max(parsedData.maxAsn, 0)) + 1;
+    if (asnCount > directAsnIndex.size()) {
+        directAsnIndex.resize(asnCount, nullptr);
+    }
+
+    std::vector<unsigned char> present(asnCount, 0);
+    std::vector<std::uint32_t> providerCounts(asnCount, 0);
+    std::vector<std::uint32_t> customerCounts(asnCount, 0);
+    std::vector<std::uint32_t> peerCounts(asnCount, 0);
+    std::vector<int> presentAsns;
+    presentAsns.reserve(std::min<std::size_t>(
+        asnCount,
+        (parsedData.providerCustomerEdges.size() + parsedData.peerEdges.size()) * 2
+    ));
+
+    auto markPresent = [&](int asn) {
+        const std::size_t index = static_cast<std::size_t>(asn);
+        if (present[index] == 0) {
+            present[index] = 1;
+            presentAsns.push_back(asn);
+        }
+    };
+
+    for (const auto& [provider, customer] : parsedData.providerCustomerEdges) {
+        markPresent(provider);
+        markPresent(customer);
+        ++customerCounts[static_cast<std::size_t>(provider)];
+        ++providerCounts[static_cast<std::size_t>(customer)];
+    }
+    for (const auto& [left, right] : parsedData.peerEdges) {
+        markPresent(left);
+        markPresent(right);
+        ++peerCounts[static_cast<std::size_t>(left)];
+        ++peerCounts[static_cast<std::size_t>(right)];
+    }
+
+    nodes.reserve(std::max(nodes.size(), presentAsns.size()));
+    for (const int asn : presentAsns) {
+        const std::size_t index = static_cast<std::size_t>(asn);
+        if (directAsnIndex[index] != nullptr) {
+            continue;
+        }
+        auto [it, inserted] = nodes.try_emplace(asn, nullptr);
+        if (inserted) {
+            it->second = std::make_unique<AS>(asn);
+        }
+        AS* node = it->second.get();
+        node->providers.reserve(providerCounts[index]);
+        node->customers.reserve(customerCounts[index]);
+        node->peers.reserve(peerCounts[index]);
+        directAsnIndex[index] = node;
+    }
+
+    for (const auto& [provider, customer] : parsedData.providerCustomerEdges) {
+        AS* p = directAsnIndex[static_cast<std::size_t>(provider)];
+        AS* c = directAsnIndex[static_cast<std::size_t>(customer)];
+        p->customers.push_back(c);
+        c->providers.push_back(p);
+    }
+
+    for (const auto& [left, right] : parsedData.peerEdges) {
+        AS* a = directAsnIndex[static_cast<std::size_t>(left)];
+        AS* b = directAsnIndex[static_cast<std::size_t>(right)];
+        a->peers.push_back(b);
+        b->peers.push_back(a);
     }
 }
 
 bool Graph::hasCycle() {
-    std::unordered_map<const AS*, std::size_t> indegree;
-    indegree.reserve(nodes.size());
-
+    std::vector<AS*> allNodes;
+    allNodes.reserve(nodes.size());
     std::queue<AS*> ready;
 
     for (const auto& [asn, node] : nodes) {
-        indegree.emplace(node.get(), node->providers.size());
+        (void)asn;
+        node->denseIndex = static_cast<int>(allNodes.size());
+        allNodes.push_back(node.get());
+    }
+
+    std::vector<std::size_t> indegree(allNodes.size(), 0);
+    for (AS* node : allNodes) {
+        indegree[static_cast<std::size_t>(node->denseIndex)] = node->providers.size();
         if (node->providers.empty()) {
-            ready.push(node.get());
+            ready.push(node);
         }
     }
 
@@ -216,13 +324,13 @@ bool Graph::hasCycle() {
         ++visitedCount;
 
         for (AS* customer : node->customers) {
-            auto indegreeIt = indegree.find(customer);
-            if (indegreeIt == indegree.end() || indegreeIt->second == 0) {
+            std::size_t& customerIndegree = indegree[static_cast<std::size_t>(customer->denseIndex)];
+            if (customerIndegree == 0) {
                 continue;
             }
 
-            --indegreeIt->second;
-            if (indegreeIt->second == 0) {
+            --customerIndegree;
+            if (customerIndegree == 0) {
                 ready.push(customer);
             }
         }
@@ -232,26 +340,45 @@ bool Graph::hasCycle() {
 }
 
 std::vector<std::vector<AS*>> Graph::flattenGraph() const {
-    std::queue<AS*> q;
+    std::vector<AS*> allNodes;
+    allNodes.reserve(nodes.size());
     for (const auto& [asn, node] : nodes) {
+        (void)asn;
         node->rank = -1;
+        node->denseIndex = static_cast<int>(allNodes.size());
+        allNodes.push_back(node.get());
+    }
+
+    std::vector<std::size_t> pendingCustomers(allNodes.size(), 0);
+    std::vector<AS*> queue;
+    queue.reserve(allNodes.size());
+    for (const auto& [asn, node] : nodes) {
+        (void)asn;
+        pendingCustomers[static_cast<std::size_t>(node->denseIndex)] = node->customers.size();
         if (node->customers.empty()) {
             node->rank = 0;
-            q.push(node.get());
+            queue.push_back(node.get());
         }
     }
 
     int maxRank = 0;
-
-    while (!q.empty()) {
-        AS* node = q.front();
-        q.pop();
+    std::size_t queueIndex = 0;
+    while (queueIndex < queue.size()) {
+        AS* node = queue[queueIndex++];
 
         for (AS* provider : node->providers) {
             if (node->rank + 1 > provider->rank) {
                 provider->rank = node->rank + 1;
                 maxRank = std::max(maxRank, provider->rank);
-                q.push(provider);
+            }
+
+            std::size_t& remainingCustomers = pendingCustomers[static_cast<std::size_t>(provider->denseIndex)];
+            if (remainingCustomers == 0) {
+                continue;
+            }
+            --remainingCustomers;
+            if (remainingCustomers == 0) {
+                queue.push_back(provider);
             }
         }
     }

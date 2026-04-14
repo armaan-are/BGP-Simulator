@@ -1,13 +1,31 @@
 #include "Parser.h"
+#include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
+#include <iterator>
 #include <stdexcept>
+#include <thread>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
+constexpr std::size_t PARALLEL_PARSE_MIN_BYTES = 8 << 20;
+constexpr std::size_t PARSE_BYTES_PER_WORKER = 8 << 20;
+
+unsigned int availableWorkerCount() {
+    const unsigned int hardwareThreads = std::thread::hardware_concurrency();
+    return hardwareThreads == 0 ? 1u : hardwareThreads;
+}
+
+struct ParseChunk {
+    const char* begin = nullptr;
+    const char* end = nullptr;
+    std::size_t startingLineNumber = 0;
+};
+
 bool parseIntToken(const char*& current, const char* end, int& value) {
     while (current < end && (*current == ' ' || *current == '\t')) {
         ++current;
@@ -98,13 +116,19 @@ private:
     struct stat stat_{};
     const char* data_ = nullptr;
 };
-}
 
-void Parser::parseFile(const std::string& filename, Graph& graph) {
-    const MappedFile file(filename);
-    const char* cursor = file.data();
-    const char* end = cursor + file.size();
-    std::size_t lineNumber = 0;
+ParsedGraphData parseRange(
+    const std::string& filename,
+    const char* begin,
+    const char* end,
+    std::size_t startingLineNumber
+) {
+    ParsedGraphData parsedData;
+    parsedData.providerCustomerEdges.reserve(120000);
+    parsedData.peerEdges.reserve(240000);
+
+    const char* cursor = begin;
+    std::size_t lineNumber = startingLineNumber;
 
     while (cursor < end) {
         ++lineNumber;
@@ -134,13 +158,133 @@ void Parser::parseFile(const std::string& filename, Graph& graph) {
         }
 
         if (relationship == -1) {
-            graph.addProviderCustomer(as1, as2);
+            parsedData.providerCustomerEdges.push_back({as1, as2});
         } else if (relationship == 0) {
-            graph.addPeer(as1, as2);
+            parsedData.peerEdges.push_back({as1, as2});
         } else {
             throw std::runtime_error(
                 "Unsupported relationship value in " + filename + " at line " + std::to_string(lineNumber)
             );
         }
+
+        parsedData.maxAsn = std::max(parsedData.maxAsn, std::max(as1, as2));
     }
+
+    return parsedData;
+}
+
+std::vector<ParseChunk> buildParseChunks(const char* begin, const char* end, unsigned int workerCount) {
+    std::vector<const char*> boundaries;
+    boundaries.reserve(static_cast<std::size_t>(workerCount) + 1);
+    boundaries.push_back(begin);
+
+    const std::size_t size = static_cast<std::size_t>(end - begin);
+    for (unsigned int worker = 1; worker < workerCount; ++worker) {
+        const char* split = begin + ((size * worker) / workerCount);
+        while (split < end && *split != '\n') {
+            ++split;
+        }
+        if (split < end) {
+            ++split;
+        }
+        if (split <= boundaries.back() || split >= end) {
+            continue;
+        }
+        boundaries.push_back(split);
+    }
+    boundaries.push_back(end);
+
+    std::vector<ParseChunk> chunks;
+    chunks.reserve(boundaries.size() - 1);
+    std::size_t startingLineNumber = 0;
+    for (std::size_t index = 0; index + 1 < boundaries.size(); ++index) {
+        chunks.push_back({boundaries[index], boundaries[index + 1], startingLineNumber});
+        startingLineNumber += static_cast<std::size_t>(std::count(boundaries[index], boundaries[index + 1], '\n'));
+    }
+    return chunks;
+}
+}
+
+ParsedGraphData Parser::parseFile(const std::string& filename) {
+    const MappedFile file(filename);
+    if (file.size() == 0) {
+        return {};
+    }
+    const char* begin = file.data();
+    const char* end = begin + file.size();
+
+    const unsigned int workerCount = std::min<unsigned int>(
+        availableWorkerCount(),
+        static_cast<unsigned int>((file.size() + PARSE_BYTES_PER_WORKER - 1) / PARSE_BYTES_PER_WORKER)
+    );
+    if (workerCount < 2 || file.size() < PARALLEL_PARSE_MIN_BYTES) {
+        return parseRange(filename, begin, end, 0);
+    }
+
+    const std::vector<ParseChunk> chunks = buildParseChunks(begin, end, workerCount);
+    if (chunks.size() < 2) {
+        return parseRange(filename, begin, end, 0);
+    }
+
+    std::vector<ParsedGraphData> partialResults(chunks.size());
+    std::vector<std::exception_ptr> workerErrors(chunks.size());
+    std::vector<std::thread> workers;
+    workers.reserve(chunks.size() - 1);
+
+    for (std::size_t index = 1; index < chunks.size(); ++index) {
+        workers.emplace_back([&, index]() {
+            try {
+                partialResults[index] = parseRange(
+                    filename,
+                    chunks[index].begin,
+                    chunks[index].end,
+                    chunks[index].startingLineNumber
+                );
+            } catch (...) {
+                workerErrors[index] = std::current_exception();
+            }
+        });
+    }
+
+    partialResults[0] = parseRange(
+        filename,
+        chunks[0].begin,
+        chunks[0].end,
+        chunks[0].startingLineNumber
+    );
+
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    for (const std::exception_ptr& workerError : workerErrors) {
+        if (workerError != nullptr) {
+            std::rethrow_exception(workerError);
+        }
+    }
+
+    ParsedGraphData merged;
+    std::size_t providerCustomerTotal = 0;
+    std::size_t peerTotal = 0;
+    for (const ParsedGraphData& partial : partialResults) {
+        providerCustomerTotal += partial.providerCustomerEdges.size();
+        peerTotal += partial.peerEdges.size();
+        merged.maxAsn = std::max(merged.maxAsn, partial.maxAsn);
+    }
+    merged.providerCustomerEdges.reserve(providerCustomerTotal);
+    merged.peerEdges.reserve(peerTotal);
+
+    for (ParsedGraphData& partial : partialResults) {
+        merged.providerCustomerEdges.insert(
+            merged.providerCustomerEdges.end(),
+            std::make_move_iterator(partial.providerCustomerEdges.begin()),
+            std::make_move_iterator(partial.providerCustomerEdges.end())
+        );
+        merged.peerEdges.insert(
+            merged.peerEdges.end(),
+            std::make_move_iterator(partial.peerEdges.begin()),
+            std::make_move_iterator(partial.peerEdges.end())
+        );
+    }
+
+    return merged;
 }

@@ -34,18 +34,9 @@ void printElapsedTime(std::chrono::steady_clock::duration duration) {
 }
 
 void printGraphSummary(const Graph& graph) {
-    std::size_t providerCustomerEdges = 0;
-    std::size_t peerEdges = 0;
-
-    for (const auto& [asn, node] : graph.nodes) {
-        (void)asn;
-        providerCustomerEdges += node->customers.size();
-        peerEdges += node->peers.size();
-    }
-
     std::cout << "AS count: " << graph.nodes.size() << "\n";
-    std::cout << "Provider/customer edges: " << providerCustomerEdges << "\n";
-    std::cout << "Peer edges: " << (peerEdges / 2) << "\n";
+    std::cout << "Provider/customer edges: " << graph.providerCustomerEdgeCount() << "\n";
+    std::cout << "Peer edges: " << graph.peerEdgeCount() << "\n";
 }
 
 int main(int argc, char* argv[]) {
