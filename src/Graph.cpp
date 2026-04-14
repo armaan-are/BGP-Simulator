@@ -203,6 +203,70 @@ void sortAndDeduplicateNeighbors(std::vector<AS*>& neighbors) {
     });
     neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
 }
+
+bool buildHierarchyRanks(
+    const std::unordered_map<int, std::unique_ptr<AS>>& nodes,
+    std::vector<std::vector<AS*>>* ranks
+) {
+    std::vector<AS*> allNodes;
+    allNodes.reserve(nodes.size());
+    for (const auto& [asn, node] : nodes) {
+        (void)asn;
+        node->rank = -1;
+        node->denseIndex = static_cast<int>(allNodes.size());
+        allNodes.push_back(node.get());
+    }
+
+    std::vector<std::size_t> pendingCustomers(allNodes.size(), 0);
+    std::vector<AS*> queue;
+    queue.reserve(allNodes.size());
+    for (AS* node : allNodes) {
+        pendingCustomers[static_cast<std::size_t>(node->denseIndex)] = node->customers.size();
+        if (node->customers.empty()) {
+            node->rank = 0;
+            queue.push_back(node);
+        }
+    }
+
+    int maxRank = 0;
+    std::size_t queueIndex = 0;
+    while (queueIndex < queue.size()) {
+        AS* node = queue[queueIndex++];
+
+        for (AS* provider : node->providers) {
+            if (node->rank + 1 > provider->rank) {
+                provider->rank = node->rank + 1;
+                maxRank = std::max(maxRank, provider->rank);
+            }
+
+            std::size_t& remainingCustomers = pendingCustomers[static_cast<std::size_t>(provider->denseIndex)];
+            if (remainingCustomers == 0) {
+                continue;
+            }
+            --remainingCustomers;
+            if (remainingCustomers == 0) {
+                queue.push_back(provider);
+            }
+        }
+    }
+
+    if (queue.size() != allNodes.size()) {
+        return false;
+    }
+
+    if (ranks == nullptr) {
+        return true;
+    }
+
+    ranks->assign(static_cast<std::size_t>(maxRank + 1), {});
+    for (auto& rankNodes : *ranks) {
+        rankNodes.reserve(allNodes.size() / std::max<std::size_t>(1, ranks->size()));
+    }
+    for (AS* node : allNodes) {
+        (*ranks)[static_cast<std::size_t>(node->rank)].push_back(node);
+    }
+    return true;
+}
 }
 
 void Graph::finalizeTopology() {
@@ -298,99 +362,16 @@ void Graph::buildFromParsedData(const ParsedGraphData& parsedData) {
 }
 
 bool Graph::hasCycle() {
-    std::vector<AS*> allNodes;
-    allNodes.reserve(nodes.size());
-    std::queue<AS*> ready;
+    return !buildHierarchyRanks(nodes, nullptr);
+}
 
-    for (const auto& [asn, node] : nodes) {
-        (void)asn;
-        node->denseIndex = static_cast<int>(allNodes.size());
-        allNodes.push_back(node.get());
-    }
-
-    std::vector<std::size_t> indegree(allNodes.size(), 0);
-    for (AS* node : allNodes) {
-        indegree[static_cast<std::size_t>(node->denseIndex)] = node->providers.size();
-        if (node->providers.empty()) {
-            ready.push(node);
-        }
-    }
-
-    std::size_t visitedCount = 0;
-
-    while (!ready.empty()) {
-        AS* node = ready.front();
-        ready.pop();
-        ++visitedCount;
-
-        for (AS* customer : node->customers) {
-            std::size_t& customerIndegree = indegree[static_cast<std::size_t>(customer->denseIndex)];
-            if (customerIndegree == 0) {
-                continue;
-            }
-
-            --customerIndegree;
-            if (customerIndegree == 0) {
-                ready.push(customer);
-            }
-        }
-    }
-
-    return visitedCount != nodes.size();
+bool Graph::buildHierarchy(std::vector<std::vector<AS*>>& ranks) const {
+    return buildHierarchyRanks(nodes, &ranks);
 }
 
 std::vector<std::vector<AS*>> Graph::flattenGraph() const {
-    std::vector<AS*> allNodes;
-    allNodes.reserve(nodes.size());
-    for (const auto& [asn, node] : nodes) {
-        (void)asn;
-        node->rank = -1;
-        node->denseIndex = static_cast<int>(allNodes.size());
-        allNodes.push_back(node.get());
-    }
-
-    std::vector<std::size_t> pendingCustomers(allNodes.size(), 0);
-    std::vector<AS*> queue;
-    queue.reserve(allNodes.size());
-    for (const auto& [asn, node] : nodes) {
-        (void)asn;
-        pendingCustomers[static_cast<std::size_t>(node->denseIndex)] = node->customers.size();
-        if (node->customers.empty()) {
-            node->rank = 0;
-            queue.push_back(node.get());
-        }
-    }
-
-    int maxRank = 0;
-    std::size_t queueIndex = 0;
-    while (queueIndex < queue.size()) {
-        AS* node = queue[queueIndex++];
-
-        for (AS* provider : node->providers) {
-            if (node->rank + 1 > provider->rank) {
-                provider->rank = node->rank + 1;
-                maxRank = std::max(maxRank, provider->rank);
-            }
-
-            std::size_t& remainingCustomers = pendingCustomers[static_cast<std::size_t>(provider->denseIndex)];
-            if (remainingCustomers == 0) {
-                continue;
-            }
-            --remainingCustomers;
-            if (remainingCustomers == 0) {
-                queue.push_back(provider);
-            }
-        }
-    }
-
-    std::vector<std::vector<AS*>> ranks(maxRank + 1);
-    for (const auto& [asn, node] : nodes) {
-        if (node->rank < 0) {
-            node->rank = 0;
-        }
-        ranks[node->rank].push_back(node.get());
-    }
-
+    std::vector<std::vector<AS*>> ranks;
+    (void)buildHierarchy(ranks);
     return ranks;
 }
 

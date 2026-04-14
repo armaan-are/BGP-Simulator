@@ -245,12 +245,10 @@ FastRoute materializeRoute(
 
 FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vector<AS*>>& ranks) {
     const auto setupStart = std::chrono::steady_clock::now();
-    std::vector<AS*> nodePtrs;
-    nodePtrs.reserve(graph.nodes.size());
+    std::vector<AS*> nodePtrs(graph.nodes.size(), nullptr);
     for (const auto& [asn, node] : graph.nodes) {
         (void)asn;
-        node->denseIndex = static_cast<int>(nodePtrs.size());
-        nodePtrs.push_back(node.get());
+        nodePtrs[static_cast<std::size_t>(node->denseIndex)] = node.get();
     }
 
     std::vector<DenseNode> denseNodes(nodePtrs.size());
@@ -737,17 +735,35 @@ std::string buildCSVChunk(const Graph& graph, const std::vector<int>& asns, std:
 Graph buildGraph(const DatasetPaths& paths) {
     Graph graph;
 
+    const auto parseStart = std::chrono::steady_clock::now();
     const ParsedGraphData parsedData = Parser::parseFile(paths.graphFile);
+    printTiming("parse_graph_file", std::chrono::steady_clock::now() - parseStart);
+
+    const auto topologyBuildStart = std::chrono::steady_clock::now();
     graph.buildFromParsedData(parsedData);
+    printTiming("build_topology", std::chrono::steady_clock::now() - topologyBuildStart);
 
-    DatasetLoader::applyROVPolicies(graph, DatasetLoader::loadROVASNs(paths.rovFile));
+    const auto rovLoadStart = std::chrono::steady_clock::now();
+    const auto rovAsns = DatasetLoader::loadROVASNs(paths.rovFile);
+    printTiming("load_rov_asns", std::chrono::steady_clock::now() - rovLoadStart);
 
+    const auto applyRovStart = std::chrono::steady_clock::now();
+    DatasetLoader::applyROVPolicies(graph, rovAsns);
+    printTiming("apply_rov", std::chrono::steady_clock::now() - applyRovStart);
+
+    const auto announcementLoadStart = std::chrono::steady_clock::now();
     const auto announcements = DatasetLoader::loadAnnouncements(paths.announcementsFile);
+    printTiming("load_announcements", std::chrono::steady_clock::now() - announcementLoadStart);
+
+    const auto seedStart = std::chrono::steady_clock::now();
     for (const auto& announcement : announcements) {
         graph.seedGraph(announcement.seedAsn, announcement.prefix, announcement.rovInvalid);
     }
+    printTiming("seed_announcements", std::chrono::steady_clock::now() - seedStart);
+
+    const auto finalizeStart = std::chrono::steady_clock::now();
     graph.finalizeTopology();
-    graph.reservePolicyStorage();
+    printTiming("finalize_topology", std::chrono::steady_clock::now() - finalizeStart);
 
     return graph;
 }
@@ -818,6 +834,7 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
     printTiming("fast_simulate_routes_total", std::chrono::steady_clock::now() - simulationStart);
 
     const auto csvStart = std::chrono::steady_clock::now();
+    const auto encodeMetadataStart = std::chrono::steady_clock::now();
     std::vector<EncodedASN> encodedAsns(simulation.nodeAsns.size());
     for (std::size_t nodeId = 0; nodeId < simulation.nodeAsns.size(); ++nodeId) {
         EncodedASN& encoded = encodedAsns[nodeId];
@@ -842,16 +859,23 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
             static_cast<std::uint32_t>(stored.size())
         };
     }
+    printTiming("fast_csv_encode_metadata", std::chrono::steady_clock::now() - encodeMetadataStart);
 
     const std::string header = "asn,prefix,as_path\n";
+    const auto estimateSizesStart = std::chrono::steady_clock::now();
     std::vector<std::uint64_t> prefixSizes;
     const std::uint64_t dataBytes = estimateFastCSVPrefixSizes(simulation, encodedAsns, prefixFragments, prefixSizes);
     const std::uint64_t totalBytes = static_cast<std::uint64_t>(header.size()) + dataBytes;
+    printTiming("fast_csv_estimate_sizes", std::chrono::steady_clock::now() - estimateSizesStart);
+
+    const auto bufferSetupStart = std::chrono::steady_clock::now();
     OutputWriter out(filename, totalBytes);
     char* output = out.data();
     std::memcpy(output, header.data(), header.size());
     out.advance(static_cast<std::uint64_t>(header.size()));
+    printTiming("fast_csv_setup_output", std::chrono::steady_clock::now() - bufferSetupStart);
 
+    const auto formatRowsStart = std::chrono::steady_clock::now();
     const unsigned int workerCount = std::min<unsigned int>(
         availableWorkerCount(),
         static_cast<unsigned int>((graph.prefixCount() + CSV_PREFIXES_PER_WORKER - 1) / CSV_PREFIXES_PER_WORKER)
@@ -911,7 +935,11 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
             out.advance(bytesWritten[worker]);
         }
     }
+    printTiming("fast_csv_format_rows", std::chrono::steady_clock::now() - formatRowsStart);
+
+    const auto flushOutputStart = std::chrono::steady_clock::now();
     out.finalize();
+    printTiming("fast_csv_flush_output", std::chrono::steady_clock::now() - flushOutputStart);
     printTiming("fast_write_csv", std::chrono::steady_clock::now() - csvStart);
 }
 

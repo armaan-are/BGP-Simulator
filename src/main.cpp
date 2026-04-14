@@ -75,20 +75,17 @@ int main(int argc, char* argv[]) {
     }
 
     try {
-        const auto cycleStart = std::chrono::steady_clock::now();
-        if (graph.hasCycle()) {
-            printTiming("cycle_check", std::chrono::steady_clock::now() - cycleStart);
+        const auto hierarchyStart = std::chrono::steady_clock::now();
+        std::vector<std::vector<AS*>> ranks;
+        if (!graph.buildHierarchy(ranks)) {
+            printTiming("build_hierarchy", std::chrono::steady_clock::now() - hierarchyStart);
             std::cerr << "Error: provider/customer cycle detected\n";
             return EXIT_HIERARCHY_CYCLE;
         }
-        printTiming("cycle_check", std::chrono::steady_clock::now() - cycleStart);
+        printTiming("build_hierarchy", std::chrono::steady_clock::now() - hierarchyStart);
 
         std::cout << "Graph built successfully!\n\n";
         printGraphSummary(graph);
-
-        const auto flattenStart = std::chrono::steady_clock::now();
-        auto ranks = graph.flattenGraph();
-        printTiming("flatten_graph", std::chrono::steady_clock::now() - flattenStart);
 
         const auto simulateDumpStart = std::chrono::steady_clock::now();
         Simulator::runFast(graph, ranks, outputFile);

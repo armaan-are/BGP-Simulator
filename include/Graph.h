@@ -20,6 +20,7 @@ public:
     void addProviderCustomer(int provider, int customer);
     void addPeer(int as1, int as2);
     void enableROV(int asn);
+    bool buildHierarchy(std::vector<std::vector<AS*>>& ranks) const;
     bool hasCycle();
     std::vector<std::vector<AS*>> flattenGraph() const;
     void seedGraph(int asn, const std::string& prefix, bool rovInvalid = false);
