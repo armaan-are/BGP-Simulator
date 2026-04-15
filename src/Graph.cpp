@@ -71,6 +71,7 @@ Graph::Graph() {
 }
 
 AS* Graph::getOrCreateAS(int asn) {
+    denseTopologyCacheValid_ = false;
     if (asn >= 0) {
         const std::size_t index = static_cast<std::size_t>(asn);
         if (index >= directAsnIndex.size()) {
@@ -206,7 +207,9 @@ void sortAndDeduplicateNeighbors(std::vector<AS*>& neighbors) {
 
 bool buildHierarchyRanks(
     const std::unordered_map<int, std::unique_ptr<AS>>& nodes,
-    std::vector<std::vector<AS*>>* ranks
+    std::vector<std::vector<AS*>>* ranks,
+    std::vector<AS*>* denseNodeOrder,
+    std::vector<DenseGraphNode>* denseTopology
 ) {
     std::vector<AS*> allNodes;
     allNodes.reserve(nodes.size());
@@ -254,6 +257,36 @@ bool buildHierarchyRanks(
         return false;
     }
 
+    if (denseNodeOrder != nullptr) {
+        *denseNodeOrder = allNodes;
+    }
+    if (denseTopology != nullptr) {
+        denseTopology->assign(allNodes.size(), {});
+        for (std::size_t nodeIndex = 0; nodeIndex < allNodes.size(); ++nodeIndex) {
+            const AS* node = allNodes[nodeIndex];
+            DenseGraphNode& denseNode = (*denseTopology)[nodeIndex];
+            denseNode.asn = node->asn;
+            denseNode.rovEnabled = node->rovEnabled;
+            denseNode.providers.reserve(node->providers.size());
+            denseNode.customers.reserve(node->customers.size());
+            denseNode.peers.reserve(node->peers.size());
+        }
+
+        for (std::size_t nodeIndex = 0; nodeIndex < allNodes.size(); ++nodeIndex) {
+            const AS* node = allNodes[nodeIndex];
+            DenseGraphNode& denseNode = (*denseTopology)[nodeIndex];
+            for (const AS* provider : node->providers) {
+                denseNode.providers.push_back(provider->denseIndex);
+            }
+            for (const AS* customer : node->customers) {
+                denseNode.customers.push_back(customer->denseIndex);
+            }
+            for (const AS* peer : node->peers) {
+                denseNode.peers.push_back(peer->denseIndex);
+            }
+        }
+    }
+
     if (ranks == nullptr) {
         return true;
     }
@@ -270,6 +303,7 @@ bool buildHierarchyRanks(
 }
 
 void Graph::finalizeTopology() {
+    denseTopologyCacheValid_ = false;
     std::vector<AS*> allNodes;
     allNodes.reserve(nodes.size());
     for (const auto& [asn, node] : nodes) {
@@ -293,6 +327,7 @@ void Graph::finalizeTopology() {
 }
 
 void Graph::buildFromParsedData(const ParsedGraphData& parsedData) {
+    denseTopologyCacheValid_ = false;
     const std::size_t asnCount = static_cast<std::size_t>(std::max(parsedData.maxAsn, 0)) + 1;
     if (asnCount > directAsnIndex.size()) {
         directAsnIndex.resize(asnCount, nullptr);
@@ -362,17 +397,29 @@ void Graph::buildFromParsedData(const ParsedGraphData& parsedData) {
 }
 
 bool Graph::hasCycle() {
-    return !buildHierarchyRanks(nodes, nullptr);
+    return !buildHierarchyRanks(nodes, nullptr, nullptr, nullptr);
 }
 
 bool Graph::buildHierarchy(std::vector<std::vector<AS*>>& ranks) const {
-    return buildHierarchyRanks(nodes, &ranks);
+    denseNodeOrderCache_.clear();
+    denseTopologyCache_.clear();
+    const bool success = buildHierarchyRanks(nodes, &ranks, &denseNodeOrderCache_, &denseTopologyCache_);
+    denseTopologyCacheValid_ = success;
+    return success;
 }
 
 std::vector<std::vector<AS*>> Graph::flattenGraph() const {
     std::vector<std::vector<AS*>> ranks;
     (void)buildHierarchy(ranks);
     return ranks;
+}
+
+const std::vector<AS*>& Graph::denseNodeOrder() const {
+    return denseNodeOrderCache_;
+}
+
+const std::vector<DenseGraphNode>& Graph::denseTopology() const {
+    return denseTopologyCache_;
 }
 
 void Graph::seedGraph(int asn, const std::string& prefix, bool rovInvalid) {

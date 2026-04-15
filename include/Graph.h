@@ -9,6 +9,14 @@
 
 struct ParsedGraphData;
 
+struct DenseGraphNode {
+    int asn = 0;
+    bool rovEnabled = false;
+    std::vector<int> providers;
+    std::vector<int> customers;
+    std::vector<int> peers;
+};
+
 class Graph {
 public:
     Graph();
@@ -34,6 +42,8 @@ public:
     void reservePolicyStorage();
     std::size_t providerCustomerEdgeCount() const;
     std::size_t peerEdgeCount() const;
+    const std::vector<AS*>& denseNodeOrder() const;
+    const std::vector<DenseGraphNode>& denseTopology() const;
 
 private:
     std::vector<AS*> directAsnIndex;
@@ -41,4 +51,7 @@ private:
     std::vector<std::string> idToPrefix;
     std::size_t providerCustomerEdgeCount_ = 0;
     std::size_t peerEdgeCount_ = 0;
+    mutable std::vector<AS*> denseNodeOrderCache_;
+    mutable std::vector<DenseGraphNode> denseTopologyCache_;
+    mutable bool denseTopologyCacheValid_ = false;
 };
