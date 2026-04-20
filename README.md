@@ -16,38 +16,7 @@ Build the optimized binary:
 make release
 ```
 
-That is the build you should use for real runs and benchmarking. It uses the release flags from the `Makefile`, including:
-
-- `-O3`
-- `-ffast-math`
-- `-march=native`
-- `-mtune=native`
-- `-flto`
-- `-fno-rtti`
-- `-DNDEBUG`
-
-Useful build commands:
-
-```bash
-make release   # fast build for actual runs
-make debug     # slower debug build
-make test      # builds and runs the test suite
-make test_many # runs the bundled many-dataset regression check
-make clean     # removes build artifacts
-make rebuild   # clean + release build
-```
-
-If the goal is performance, use `make release`.
-
-After building, run the simulator with:
-
-```bash
-./simulator ...
-```
-
-## 2. Command line format
-
-The simulator supports these two forms:
+After building, run the simulator with these two CLI forms:
 
 ```bash
 ./simulator <dataset_dir> [output_csv]
@@ -254,39 +223,3 @@ The output path is much faster because it precomputes ASN text metadata, precomp
 ### Limited parallelism is used where it helps
 
 The parser, graph preparation, simulation, and CSV writing can use worker threads on large inputs, while still respecting the branch's two-CPU cap.
-
-## Additional notes
-
-### Execution paths
-
-There are two execution paths in the codebase:
-
-- The reference object-model path:
-  - `Simulator::buildGraph`
-  - `Graph::flattenGraph`
-  - `Graph::propagate`
-  - `Simulator::dumpCSV`
-- The optimized CLI path:
-  - `Simulator::runDatasetFast`
-
-The command-line binary uses the optimized fast path.
-
-### Testing
-
-The project includes:
-
-- unit tests for graph creation, cycle detection, parser behavior, peer symmetry, propagation, loop rejection, and ROV
-- dataset-loader tests for both supported announcement CSV headers
-- regression tests for the provided benchmark datasets on the reference path
-- regression tests for the optimized CLI fast path
-
-### Assignment compliance summary
-
-This repository still satisfies the core project requirements:
-
-- builds the AS graph from CAIDA-style relationship files
-- tracks each AS's ASN, providers, customers, and peers
-- detects provider/customer cycles and exits with a dedicated return code
-- applies the required route preference rules
-- reads announcements and ROV inputs and writes `ribs.csv`-compatible output
-- supports prefixes as opaque strings, so both IPv4 and IPv6-style prefix text work

@@ -7,3 +7,7 @@ cse3150_course_project (2).pdf
 *.o
 aiadaptations.txt
 bench 2/**
+many/**
+many/
+bench/
+build/
