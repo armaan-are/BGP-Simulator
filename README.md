@@ -1,16 +1,38 @@
 # BGP Simulator
 
-This project is a C++ BGP routing simulator for a CAIDA-style AS relationship graph. It reads the topology, applies ROV to selected ASNs, computes final routes under valley-free policy, and writes the resulting local RIBs to CSV.
+A C++23 BGP routing simulator for CAIDA-style AS relationship graphs.
 
-The current branch is materially faster than `main`. The CLI entrypoint already uses the optimized execution path, so the normal way to run the simulator is also the fast way to run it.
+It:
 
-## Build
+- builds an AS graph from CAIDA relationship data
+- loads seeded announcements from `anns.csv`
+- enables ROV for ASNs listed in `rov_asns.csv`
+- computes final valley-free routes
+- writes local RIB results to CSV
+
+The current CLI path uses the optimized dense simulator, so the normal way to run the program is already the fast path.
+
+## What Matters For This Project
+
+The assignment in `instructions.txt` effectively constrains the simulator to:
+
+- preserve correct BGP preference ordering: customer > peer > provider
+- break ties by shortest AS path, then lowest next-hop ASN
+- apply ROV by dropping `rov_invalid=True` announcements at ROV-enabled ASes
+- propagate routes up, then across one peer hop, then down
+- detect provider/customer cycles and exit cleanly
+- stay within 2 CPUs and 8 GB RAM for speed testing
+- produce output equivalent to the provided `ribs.csv`
+
+All performance notes in this repo assume those rules stay unchanged.
+
+## Quick Start
 
 Requirements:
 
 - `g++` with C++23 support
 - `make`
-- `bash` for the comparison script
+- `bash`
 
 Build the optimized binary:
 
@@ -18,7 +40,84 @@ Build the optimized binary:
 make release
 ```
 
-The release build currently uses:
+Run on a dataset directory:
+
+```bash
+./simulator "bench/prefix" prefix_output.csv
+```
+
+Verify the output:
+
+```bash
+bash compare_output.sh "bench/prefix/ribs.csv" prefix_output.csv
+```
+
+Run unit and regression tests:
+
+```bash
+make test
+make test_many
+```
+
+Run the benchmark helper:
+
+```bash
+./benchmark.sh
+./benchmark.sh prefix
+./benchmark.sh many subprefix
+```
+
+## CLI
+
+Supported forms:
+
+```bash
+./simulator <dataset_dir> [output_csv]
+./simulator <graph_file> <anns.csv> <rov_asns.csv> [output_csv]
+```
+
+If `output_csv` is omitted, the program writes to `ribs.csv`.
+
+When you pass a dataset directory, the loader automatically uses:
+
+- the newest `CAIDAASGraphCollector_*.txt` file in that directory
+- `anns.csv`
+- `rov_asns.csv`
+
+Examples:
+
+```bash
+./simulator "bench/prefix"
+./simulator "bench/prefix" prefix_output.csv
+./simulator graph.txt anns.csv rov_asns.csv output.csv
+```
+
+## Timing And Benchmarking
+
+Enable timing output with:
+
+```bash
+SIMULATOR_TIMING=1 ./simulator "bench/prefix" prefix_output.csv
+```
+
+This prints stage timings to `stderr` and total elapsed time to `stdout`.
+
+`benchmark.sh` builds the release binary, runs one or more benchmark datasets, verifies the output, and prints the timing breakdown.
+
+## Build Targets
+
+Useful targets:
+
+```bash
+make release
+make debug
+make test
+make test_many
+make clean
+make rebuild
+```
+
+The release build uses:
 
 - `-O3`
 - `-ffast-math`
@@ -28,70 +127,18 @@ The release build currently uses:
 - `-fno-rtti`
 - `-DNDEBUG`
 
-Useful targets:
-
-```bash
-make release
-make debug
-make test
-make clean
-make rebuild
-```
-
-## Run
-
-Supported CLI forms:
-
-```bash
-./simulator <dataset_dir> [output_csv]
-./simulator <graph_file> <anns.csv> <rov_asns.csv> [output_csv]
-```
-
-If `output_csv` is omitted, the simulator writes to `ribs.csv`.
-
-Examples:
-
-```bash
-./simulator "bench/prefix" prefix_output.csv
-./simulator graph.txt anns.csv rov_asns.csv output.csv
-```
-
-If you pass a dataset directory, the simulator automatically uses:
-
-- the newest `CAIDAASGraphCollector_*.txt` file in that directory
-- `anns.csv`
-- `rov_asns.csv`
-
-For timing output during profiling:
-
-```bash
-SIMULATOR_TIMING=1 ./simulator "bench/prefix" prefix_output.csv
-```
-
-## Verify Output
-
-```bash
-bash "bench/compare_output.sh" "bench/prefix/ribs.csv" prefix_output.csv
-```
-
-Run the regression suite with:
-
-```bash
-make test
-```
-
 ## Input Formats
 
 ### Graph File
 
-The graph parser accepts either whitespace-delimited lines:
+The parser accepts either whitespace-delimited rows:
 
 ```text
 1 2 -1
 3 4 0
 ```
 
-or CAIDA pipe-delimited lines:
+or CAIDA pipe-delimited rows:
 
 ```text
 1|2|-1|bgp
@@ -103,7 +150,7 @@ Relationship values:
 - `-1`: provider to customer
 - `0`: peer to peer
 
-Lines starting with `#` are ignored.
+Lines beginning with `#` are ignored.
 
 ### Announcements CSV
 
@@ -128,11 +175,13 @@ Accepted boolean values for `rov_invalid`:
 - `1`
 - `0`
 
+The loader supports both IPv4 and IPv6 prefix strings.
+
 ### ROV ASN File
 
-This file contains one ASN per line. Each listed ASN is treated as ROV-enabled and drops invalid announcements.
+This file contains one ASN per line. Each listed ASN is treated as ROV-enabled.
 
-## Output
+## Output Format
 
 The simulator writes:
 
@@ -140,145 +189,91 @@ The simulator writes:
 asn,prefix,as_path
 ```
 
-Single-element paths intentionally keep the trailing comma to match the benchmark files.
+Single-element paths intentionally keep the trailing comma so the output remains equivalent to the benchmark files.
 
-## Implemented Speed Optimizations
+## Exit Behavior
 
-These are the speed optimizations present in this branch relative to `main`, and they reflect the current code.
+The program currently uses:
 
-### 1. Faster release build configuration
+- exit code `1` for parse or input errors
+- exit code `2` for provider/customer cycle detection
+- exit code `3` for CLI usage errors
 
-The recommended build is `make release`, which enables `-O3`, link-time optimization, native CPU tuning, and removes debug-only overhead.
+## How The Fast Path Works
 
-### 2. Direct ASN index in the graph
+At a high level:
 
-The graph keeps both:
+1. `DatasetLoader` resolves the graph, announcements, and ROV inputs.
+2. `Parser` reads the CAIDA graph, using `mmap` and chunked parsing for large files.
+3. `Graph` builds dense ASN lookup structures and computes propagation ranks.
+4. `Simulator::runFast` converts the graph into dense node arrays.
+5. Each prefix is simulated independently using integer-indexed route tables.
+6. Output is pre-sized, memory-mapped, and formatted in parallel.
 
-- the normal `unordered_map<int, std::unique_ptr<AS>>`
-- a dense `directAsnIndex` table for fast ASN-to-node lookup
+This separates the correctness-facing object model from the throughput-oriented simulation path.
 
-This avoids repeated hash-table lookups in graph construction and setup.
+## Current Performance-Oriented Design Choices
 
-### 3. Lighter AS adjacency representation
+The current code already includes these important speedups:
 
-Compared to `main`, AS adjacency lists now store raw `AS*` pointers instead of `shared_ptr` and `weak_ptr` wrappers. That removes reference-counting overhead and reduces pointer indirection in hot traversal code.
+- release build defaults tuned for optimized native execution
+- direct ASN indexing in addition to hashed node lookup
+- raw-pointer adjacency lists instead of shared ownership wrappers
+- parse-first, build-second graph loading
+- memory-mapped graph input
+- chunked parallel graph parsing
+- degree counting plus adjacency pre-reservation
+- prefix interning to compact integer IDs
+- vector-based local RIB and receive-queue storage
+- active-prefix tracking instead of full rescans
+- dirty-prefix export lists for propagation phases
+- epoch-based deduplication of queued prefixes
+- pre-reserved policy storage after prefix count is known
+- dense integer-based fast simulation path
+- prefix-level parallelism in the fast simulator
+- reusable peer-phase snapshot buffers
+- precomputed output text fragments and byte counts
+- memory-mapped CSV output
+- parallel CSV formatting
+- `std::to_chars` for integer formatting
 
-### 4. Parse-first, build-second graph loading
+## Repository Map
 
-The graph file is parsed into compact provider/customer and peer edge arrays first, and the graph object is built afterward in a dedicated pass. This avoids mutating the full graph object on every parsed line.
+- [src/main.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/main.cpp): CLI entrypoint and timing output
+- [src/Simulator.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/Simulator.cpp): dense fast simulation and CSV writing
+- [src/Graph.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/Graph.cpp): graph construction, hierarchy building, classic propagation support
+- [src/parser.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/parser.cpp): CAIDA graph parsing
+- [src/DatasetLoader.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/DatasetLoader.cpp): dataset resolution and CSV/text loading
+- [src/tests.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/tests.cpp): unit and regression tests
+- [benchmark.sh](/Users/arm44n/Documents/school/3150/BGP%20Simulator/benchmark.sh): benchmark helper
+- [compare_output.sh](/Users/arm44n/Documents/school/3150/BGP%20Simulator/compare_output.sh): output comparison helper
+- [instructions.txt](/Users/arm44n/Documents/school/3150/BGP%20Simulator/instructions.txt): assignment specification
 
-### 5. Memory-mapped graph parsing
+## Optimization Backlog
 
-Large graph files are read with `mmap` instead of line-by-line stream parsing, which reduces input overhead.
+For ideas beyond the optimizations already implemented, see [OPTIMIZATION_IDEAS.md](/Users/arm44n/Documents/school/3150/BGP%20Simulator/OPTIMIZATION_IDEAS.md).
 
-### 6. Parallel graph parsing
+That document lists 200 possible speedup ideas filtered to stay compatible with `instructions.txt`:
 
-For large enough inputs, the parser splits the mapped file into chunks and parses those chunks on multiple worker threads before merging the edge vectors.
+- exact output must remain equivalent
+- semantics for valley-free routing and ROV must stay intact
+- ideas must fit within the 2 CPU and 8 GB RAM grading limits
 
-### 7. Pre-sized graph construction
+## Recommended Workflow
 
-While building from parsed edges, the code counts provider, customer, and peer degrees first and then reserves the final adjacency capacity for each AS before wiring neighbors. That cuts down on vector growth and copying.
+For correctness:
 
-### 8. Prefix interning
+```bash
+make test
+make test_many
+```
 
-Prefixes are interned once into compact `PrefixId` integers. The hot routing logic works on prefix IDs instead of repeated string hashing and string comparison.
+For performance work:
 
-### 9. Vector-based routing tables
+```bash
+make release
+SIMULATOR_TIMING=1 ./simulator "bench/many" many_output.csv
+bash compare_output.sh "bench/many/ribs.csv" many_output.csv
+```
 
-The BGP policy stores local RIB state and receive queues in vectors indexed by `PrefixId`, using small presence markers instead of map-heavy lookups in the hot path.
-
-### 10. Active-prefix tracking
-
-The policy only processes prefixes that actually have received work queued, instead of rescanning every prefix on every pass.
-
-### 11. Dirty-prefix export lists
-
-The policy tracks which prefixes became exportable and only re-exports those changed prefixes to providers, peers, and customers.
-
-### 12. Epoch-mark deduplication
-
-Per-prefix epoch marks prevent the same prefix from being queued repeatedly within the same export phase. That removes duplicated propagation work without needing expensive clears of large mark arrays.
-
-### 13. Pre-reserved policy storage
-
-Once the graph knows the total prefix count, each node reserves policy storage up front to reduce repeated allocations during route installation and propagation.
-
-### 14. Shared AS-path storage in the object-model path
-
-Announcements share `PathData` with manual reference counting, so route exports do not always duplicate the full AS path. A new path is allocated only when a node installs and extends a route.
-
-### 15. Optimized hierarchy construction
-
-Hierarchy/rank building uses dense node indices and a queue-based bottom-up pass over customer counts. That is cheaper than repeated pointer-heavy graph walks.
-
-### 16. Parallel work on node batches
-
-Several graph phases use worker threads over batches of nodes, including topology finalization, policy storage reservation, and parts of the object-model propagation path.
-
-### 17. Separate dense fast simulation path
-
-The CLI now calls `Simulator::runFast`, which bypasses the older generic propagation pipeline for the main execution path.
-
-### 18. Dense integer-based simulation state
-
-The fast path converts the graph into dense node arrays and dense rank arrays, then computes routes using integer node IDs and compact per-prefix route tables instead of object-heavy lookups.
-
-### 19. Prefix-level simulation parallelism
-
-The fast simulator distributes independent prefixes across worker threads, which is a good fit because each prefix can be computed separately once the topology is built.
-
-### 20. Reused peer-phase snapshot buffer
-
-The fast simulator takes the pre-peer route snapshot with a bulk `memcpy` into a reusable buffer instead of rebuilding that state structure expensively per comparison.
-
-### 21. Precomputed output metadata
-
-Before writing CSV, the fast path precomputes ASN text encodings, prefix fragments, path text lengths, and byte-size estimates so the writer avoids repeated formatting work.
-
-### 22. Memory-mapped CSV output
-
-The fast CSV writer pre-sizes the output file, memory-maps it, and writes directly into the mapped buffer instead of relying on slower stream formatting.
-
-### 23. Parallel CSV formatting
-
-CSV output is split into independent prefix ranges and formatted by multiple worker threads after byte ranges are estimated up front.
-
-### 24. Faster integer formatting
-
-Hot output code uses `std::to_chars` instead of stream formatting for integer conversion.
-
-## Optimization Ideas For Next Iteration
-
-These are concrete next steps that should be evaluated after measuring with `SIMULATOR_TIMING=1`.
-
-### 1. Avoid per-install path-vector copies in `BGP::processReceived`
-
-The object-model path still copies `bestCandidate->as_path->path` into a new `std::vector<int>` before appending the local ASN. A path representation based on parent links, like the dense fast path already uses, would remove that copy from the install path.
-
-### 2. Intern announcement prefixes while loading `anns.csv`
-
-Announcements currently keep prefixes as strings until seeding. Interning them earlier would reduce temporary string allocation and repeated hash work during graph seeding.
-
-### 3. Replace `std::vector<Announcement>` receive queues with a flatter queue layout
-
-The current receive queue is one vector per prefix. A flatter arena-style queue or small-buffer queue could reduce allocator churn when many announcements arrive for the same prefix.
-
-### 4. Pool `PathData` allocations
-
-Shared path storage still allocates each new `PathData` individually with `new`. A pool allocator or monotonic arena would likely reduce allocation overhead and fragmentation.
-
-### 5. Remove remaining hash lookups from CSV row discovery
-
-The fast path is already dense, but the legacy `dumpCSV` path still gathers rows through the object model. If that path still matters, it should iterate a stable dense node array instead of the unordered-map node container.
-
-### 6. Compress dense route fields
-
-The fast route structure could likely use narrower integer types for relationship, validity, and some path metadata. That would improve cache density if benchmarks are route-table-bound.
-
-### 7. Add prefix-count and graph-size thresholds for each threaded phase
-
-Threading is already used in several places, but the thresholds are static. Tuning or auto-tuning those thresholds per phase could avoid cases where thread startup costs dominate smaller runs.
-
-### 8. Benchmark a CSR-style topology layout
-
-The dense fast path still stores neighbor lists as one vector per node. A compressed sparse row layout could improve memory locality during large scans over providers, customers, and peers.
+Only keep an optimization if it preserves the same routing decisions and output format.

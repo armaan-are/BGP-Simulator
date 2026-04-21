@@ -35,6 +35,24 @@ unsigned int availableWorkerCount() {
     return hardwareThreads == 0 ? 1u : hardwareThreads;
 }
 
+std::size_t envSizeOrDefault(const char* name, std::size_t fallback) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') {
+        return fallback;
+    }
+
+    std::size_t parsed = 0;
+    const char* cursor = value;
+    while (*cursor != '\0') {
+        if (*cursor < '0' || *cursor > '9') {
+            return fallback;
+        }
+        parsed = parsed * 10 + static_cast<std::size_t>(*cursor - '0');
+        ++cursor;
+    }
+    return parsed == 0 ? fallback : parsed;
+}
+
 struct DenseNode {
     int asn = 0;
     bool rovEnabled = false;
@@ -312,9 +330,10 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
     }
     printTiming("fast_setup", std::chrono::steady_clock::now() - setupStart);
 
+    const std::size_t prefixesPerWorker = envSizeOrDefault("SIMULATOR_PREFIXES_PER_WORKER", PREFIXES_PER_WORKER);
     const unsigned int workerCount = std::min<unsigned int>(
         availableWorkerCount(),
-        static_cast<unsigned int>((graph.prefixCount() + PREFIXES_PER_WORKER - 1) / PREFIXES_PER_WORKER)
+        static_cast<unsigned int>((graph.prefixCount() + prefixesPerWorker - 1) / prefixesPerWorker)
     );
 
     const auto simulationStart = std::chrono::steady_clock::now();
@@ -342,35 +361,62 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                     RouteCandidate bestCandidate;
 
                     const DenseNode& node = denseNodes[static_cast<std::size_t>(nodeId)];
-                    for (int customerId : node.customers) {
-                        const FastRoute& customerRoute = result.routes[static_cast<std::size_t>(customerId)];
-                        if (!customerRoute.valid) {
-                            continue;
-                        }
-                        if (customerRoute.relationship != Relationship::CUSTOMER
-                            && customerRoute.relationship != Relationship::ORIGIN) {
-                            continue;
-                        }
-                        if (node.rovEnabled && customerRoute.rovInvalid) {
-                            continue;
-                        }
+                    if (node.rovEnabled) {
+                        for (int customerId : node.customers) {
+                            const FastRoute& customerRoute = result.routes[static_cast<std::size_t>(customerId)];
+                            if (!customerRoute.valid || customerRoute.rovInvalid) {
+                                continue;
+                            }
+                            if (customerRoute.relationship != Relationship::CUSTOMER
+                                && customerRoute.relationship != Relationship::ORIGIN) {
+                                continue;
+                            }
 
-                        const int candidatePathLength = customerRoute.pathLength + 1;
-                        const int candidateNextHop = denseNodes[static_cast<std::size_t>(customerId)].asn;
-                        if (!isBetterRoute(Relationship::CUSTOMER, candidatePathLength, candidateNextHop, bestRoute)) {
-                            continue;
-                        }
+                            const int candidatePathLength = customerRoute.pathLength + 1;
+                            const int candidateNextHop = denseNodes[static_cast<std::size_t>(customerId)].asn;
+                            if (!isBetterRoute(Relationship::CUSTOMER, candidatePathLength, candidateNextHop, bestRoute)) {
+                                continue;
+                            }
 
-                        bestCandidate = {
-                            &customerRoute,
-                            candidateNextHop,
-                            candidatePathLength,
-                            Relationship::CUSTOMER,
-                        };
-                        bestRoute.valid = true;
-                        bestRoute.relationship = Relationship::CUSTOMER;
-                        bestRoute.pathLength = candidatePathLength;
-                        bestRoute.nextHopAsn = candidateNextHop;
+                            bestCandidate = {
+                                &customerRoute,
+                                candidateNextHop,
+                                candidatePathLength,
+                                Relationship::CUSTOMER,
+                            };
+                            bestRoute.valid = true;
+                            bestRoute.relationship = Relationship::CUSTOMER;
+                            bestRoute.pathLength = candidatePathLength;
+                            bestRoute.nextHopAsn = candidateNextHop;
+                        }
+                    } else {
+                        for (int customerId : node.customers) {
+                            const FastRoute& customerRoute = result.routes[static_cast<std::size_t>(customerId)];
+                            if (!customerRoute.valid) {
+                                continue;
+                            }
+                            if (customerRoute.relationship != Relationship::CUSTOMER
+                                && customerRoute.relationship != Relationship::ORIGIN) {
+                                continue;
+                            }
+
+                            const int candidatePathLength = customerRoute.pathLength + 1;
+                            const int candidateNextHop = denseNodes[static_cast<std::size_t>(customerId)].asn;
+                            if (!isBetterRoute(Relationship::CUSTOMER, candidatePathLength, candidateNextHop, bestRoute)) {
+                                continue;
+                            }
+
+                            bestCandidate = {
+                                &customerRoute,
+                                candidateNextHop,
+                                candidatePathLength,
+                                Relationship::CUSTOMER,
+                            };
+                            bestRoute.valid = true;
+                            bestRoute.relationship = Relationship::CUSTOMER;
+                            bestRoute.pathLength = candidatePathLength;
+                            bestRoute.nextHopAsn = candidateNextHop;
+                        }
                     }
 
                     if (bestCandidate.valid()) {
@@ -394,34 +440,60 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                 RouteCandidate bestCandidate;
 
                 const DenseNode& node = denseNodes[nodeId];
-                for (int peerId : node.peers) {
-                    const FastRoute& peerRoute = routesBeforePeers[static_cast<std::size_t>(peerId)];
-                    if (!peerRoute.valid) {
-                        continue;
-                    }
-                    if (peerRoute.relationship != Relationship::CUSTOMER
-                        && peerRoute.relationship != Relationship::ORIGIN) {
-                        continue;
-                    }
-                    if (node.rovEnabled && peerRoute.rovInvalid) {
-                        continue;
-                    }
-                    const int candidatePathLength = peerRoute.pathLength + 1;
-                    const int candidateNextHop = denseNodes[static_cast<std::size_t>(peerId)].asn;
-                    if (!isBetterRoute(Relationship::PEER, candidatePathLength, candidateNextHop, bestRoute)) {
-                        continue;
-                    }
+                if (node.rovEnabled) {
+                    for (int peerId : node.peers) {
+                        const FastRoute& peerRoute = routesBeforePeers[static_cast<std::size_t>(peerId)];
+                        if (!peerRoute.valid || peerRoute.rovInvalid) {
+                            continue;
+                        }
+                        if (peerRoute.relationship != Relationship::CUSTOMER
+                            && peerRoute.relationship != Relationship::ORIGIN) {
+                            continue;
+                        }
+                        const int candidatePathLength = peerRoute.pathLength + 1;
+                        const int candidateNextHop = denseNodes[static_cast<std::size_t>(peerId)].asn;
+                        if (!isBetterRoute(Relationship::PEER, candidatePathLength, candidateNextHop, bestRoute)) {
+                            continue;
+                        }
 
-                    bestCandidate = {
-                        &peerRoute,
-                        candidateNextHop,
-                        candidatePathLength,
-                        Relationship::PEER,
-                    };
-                    bestRoute.valid = true;
-                    bestRoute.relationship = Relationship::PEER;
-                    bestRoute.pathLength = candidatePathLength;
-                    bestRoute.nextHopAsn = candidateNextHop;
+                        bestCandidate = {
+                            &peerRoute,
+                            candidateNextHop,
+                            candidatePathLength,
+                            Relationship::PEER,
+                        };
+                        bestRoute.valid = true;
+                        bestRoute.relationship = Relationship::PEER;
+                        bestRoute.pathLength = candidatePathLength;
+                        bestRoute.nextHopAsn = candidateNextHop;
+                    }
+                } else {
+                    for (int peerId : node.peers) {
+                        const FastRoute& peerRoute = routesBeforePeers[static_cast<std::size_t>(peerId)];
+                        if (!peerRoute.valid) {
+                            continue;
+                        }
+                        if (peerRoute.relationship != Relationship::CUSTOMER
+                            && peerRoute.relationship != Relationship::ORIGIN) {
+                            continue;
+                        }
+                        const int candidatePathLength = peerRoute.pathLength + 1;
+                        const int candidateNextHop = denseNodes[static_cast<std::size_t>(peerId)].asn;
+                        if (!isBetterRoute(Relationship::PEER, candidatePathLength, candidateNextHop, bestRoute)) {
+                            continue;
+                        }
+
+                        bestCandidate = {
+                            &peerRoute,
+                            candidateNextHop,
+                            candidatePathLength,
+                            Relationship::PEER,
+                        };
+                        bestRoute.valid = true;
+                        bestRoute.relationship = Relationship::PEER;
+                        bestRoute.pathLength = candidatePathLength;
+                        bestRoute.nextHopAsn = candidateNextHop;
+                    }
                 }
 
                 if (bestCandidate.valid()) {
@@ -440,31 +512,54 @@ FastSimulation simulateFastRoutes(const Graph& graph, const std::vector<std::vec
                     RouteCandidate bestCandidate;
 
                     const DenseNode& node = denseNodes[static_cast<std::size_t>(nodeId)];
-                    for (int providerId : node.providers) {
-                        const FastRoute& providerRoute = result.routes[static_cast<std::size_t>(providerId)];
-                        if (!providerRoute.valid) {
-                            continue;
-                        }
-                        if (node.rovEnabled && providerRoute.rovInvalid) {
-                            continue;
-                        }
+                    if (node.rovEnabled) {
+                        for (int providerId : node.providers) {
+                            const FastRoute& providerRoute = result.routes[static_cast<std::size_t>(providerId)];
+                            if (!providerRoute.valid || providerRoute.rovInvalid) {
+                                continue;
+                            }
 
-                        const int candidatePathLength = providerRoute.pathLength + 1;
-                        const int candidateNextHop = denseNodes[static_cast<std::size_t>(providerId)].asn;
-                        if (!isBetterRoute(Relationship::PROVIDER, candidatePathLength, candidateNextHop, bestRoute)) {
-                            continue;
-                        }
+                            const int candidatePathLength = providerRoute.pathLength + 1;
+                            const int candidateNextHop = denseNodes[static_cast<std::size_t>(providerId)].asn;
+                            if (!isBetterRoute(Relationship::PROVIDER, candidatePathLength, candidateNextHop, bestRoute)) {
+                                continue;
+                            }
 
-                        bestCandidate = {
-                            &providerRoute,
-                            candidateNextHop,
-                            candidatePathLength,
-                            Relationship::PROVIDER,
-                        };
-                        bestRoute.valid = true;
-                        bestRoute.relationship = Relationship::PROVIDER;
-                        bestRoute.pathLength = candidatePathLength;
-                        bestRoute.nextHopAsn = candidateNextHop;
+                            bestCandidate = {
+                                &providerRoute,
+                                candidateNextHop,
+                                candidatePathLength,
+                                Relationship::PROVIDER,
+                            };
+                            bestRoute.valid = true;
+                            bestRoute.relationship = Relationship::PROVIDER;
+                            bestRoute.pathLength = candidatePathLength;
+                            bestRoute.nextHopAsn = candidateNextHop;
+                        }
+                    } else {
+                        for (int providerId : node.providers) {
+                            const FastRoute& providerRoute = result.routes[static_cast<std::size_t>(providerId)];
+                            if (!providerRoute.valid) {
+                                continue;
+                            }
+
+                            const int candidatePathLength = providerRoute.pathLength + 1;
+                            const int candidateNextHop = denseNodes[static_cast<std::size_t>(providerId)].asn;
+                            if (!isBetterRoute(Relationship::PROVIDER, candidatePathLength, candidateNextHop, bestRoute)) {
+                                continue;
+                            }
+
+                            bestCandidate = {
+                                &providerRoute,
+                                candidateNextHop,
+                                candidatePathLength,
+                                Relationship::PROVIDER,
+                            };
+                            bestRoute.valid = true;
+                            bestRoute.relationship = Relationship::PROVIDER;
+                            bestRoute.pathLength = candidatePathLength;
+                            bestRoute.nextHopAsn = candidateNextHop;
+                        }
                     }
 
                     if (bestCandidate.valid()) {
@@ -876,9 +971,10 @@ void runFast(const Graph& graph, const std::vector<std::vector<AS*>>& ranks, con
     printTiming("fast_csv_setup_output", std::chrono::steady_clock::now() - bufferSetupStart);
 
     const auto formatRowsStart = std::chrono::steady_clock::now();
+    const std::size_t csvPrefixesPerWorker = envSizeOrDefault("SIMULATOR_CSV_PREFIXES_PER_WORKER", CSV_PREFIXES_PER_WORKER);
     const unsigned int workerCount = std::min<unsigned int>(
         availableWorkerCount(),
-        static_cast<unsigned int>((graph.prefixCount() + CSV_PREFIXES_PER_WORKER - 1) / CSV_PREFIXES_PER_WORKER)
+        static_cast<unsigned int>((graph.prefixCount() + csvPrefixesPerWorker - 1) / csvPrefixesPerWorker)
     );
     if (workerCount < 2 || graph.prefixCount() < 2) {
         const std::uint64_t bytesWritten = writeFastCSVRange(

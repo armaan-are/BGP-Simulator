@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <cstdlib>
 #include <exception>
 #include <fcntl.h>
 #include <iterator>
@@ -12,12 +13,30 @@
 #include <unistd.h>
 
 namespace {
-constexpr std::size_t PARALLEL_PARSE_MIN_BYTES = 8 << 20;
-constexpr std::size_t PARSE_BYTES_PER_WORKER = 8 << 20;
+constexpr std::size_t PARALLEL_PARSE_MIN_BYTES = 4 << 20;
+constexpr std::size_t PARSE_BYTES_PER_WORKER = 4 << 20;
 
 unsigned int availableWorkerCount() {
     const unsigned int hardwareThreads = std::thread::hardware_concurrency();
     return hardwareThreads == 0 ? 1u : hardwareThreads;
+}
+
+std::size_t envSizeOrDefault(const char* name, std::size_t fallback) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') {
+        return fallback;
+    }
+
+    std::size_t parsed = 0;
+    const char* cursor = value;
+    while (*cursor != '\0') {
+        if (*cursor < '0' || *cursor > '9') {
+            return fallback;
+        }
+        parsed = parsed * 10 + static_cast<std::size_t>(*cursor - '0');
+        ++cursor;
+    }
+    return parsed == 0 ? fallback : parsed;
 }
 
 struct ParseChunk {
@@ -213,11 +232,13 @@ ParsedGraphData Parser::parseFile(const std::string& filename) {
     const char* begin = file.data();
     const char* end = begin + file.size();
 
+    const std::size_t parseBytesPerWorker = envSizeOrDefault("SIMULATOR_PARSE_BYTES_PER_WORKER", PARSE_BYTES_PER_WORKER);
+    const std::size_t parallelParseMinBytes = envSizeOrDefault("SIMULATOR_PARALLEL_PARSE_MIN_BYTES", PARALLEL_PARSE_MIN_BYTES);
     const unsigned int workerCount = std::min<unsigned int>(
         availableWorkerCount(),
-        static_cast<unsigned int>((file.size() + PARSE_BYTES_PER_WORKER - 1) / PARSE_BYTES_PER_WORKER)
+        static_cast<unsigned int>((file.size() + parseBytesPerWorker - 1) / parseBytesPerWorker)
     );
-    if (workerCount < 2 || file.size() < PARALLEL_PARSE_MIN_BYTES) {
+    if (workerCount < 2 || file.size() < parallelParseMinBytes) {
         return parseRange(filename, begin, end, 0);
     }
 

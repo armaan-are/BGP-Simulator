@@ -49,11 +49,13 @@ print:
 # TEST BUILD
 # =========================
 
-TEST_OBJ = build/AS.o build/BGP.o build/DatasetLoader.o build/Graph.o build/ROV.o build/Simulator.o build/parser.o build/tests.o
+TEST_BUILD_DIR = build/test
+TEST_SRC = $(filter-out $(SRC_DIR)/main.cpp, $(wildcard $(SRC_DIR)/*.cpp))
+TEST_OBJ = $(patsubst $(SRC_DIR)/%.cpp,$(TEST_BUILD_DIR)/%.o,$(TEST_SRC))
 
-build/tests.o: src/tests.cpp
-	mkdir -p build
-	$(CXX) $(TEST_CXXFLAGS) -c src/tests.cpp -o build/tests.o
+$(TEST_BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp
+	mkdir -p $(TEST_BUILD_DIR)
+	$(CXX) $(TEST_CXXFLAGS) -c $< -o $@
 
 test_runner: $(TEST_OBJ)
 	$(CXX) $(TEST_CXXFLAGS) $(TEST_OBJ) -o test_runner
