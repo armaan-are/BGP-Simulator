@@ -96,8 +96,9 @@ void test_parser() {
     }
 
     Graph g;
-
-    Parser::parseFile(filename, g);
+    const ParsedGraphData parsed = Parser::parseFile(filename);
+    g.buildFromParsedData(parsed);
+    g.finalizeTopology();
 
     assert(!g.nodes.empty());
     assert(g.nodes.size() == 4);
@@ -153,7 +154,9 @@ void test_pipe_delimited_parser() {
     }
 
     Graph g;
-    Parser::parseFile(filename, g);
+    const ParsedGraphData parsed = Parser::parseFile(filename);
+    g.buildFromParsedData(parsed);
+    g.finalizeTopology();
 
     assert(g.nodes.size() == 3);
     assert(g.nodes[11]->customers.size() == 1);
@@ -297,11 +300,10 @@ void test_parser_rejects_unsupported_relationship() {
         out << "1|2|1|bgp\n";
     }
 
-    Graph g;
     bool threw = false;
 
     try {
-        Parser::parseFile(filename, g);
+        (void)Parser::parseFile(filename);
     } catch (const std::runtime_error&) {
         threw = true;
     }
@@ -436,6 +438,7 @@ void runDatasetRegressionCase(const std::filesystem::path& datasetDir, const std
     auto ranks = graph.flattenGraph();
     graph.propagate(ranks);
 
+    std::filesystem::create_directories("tests");
     const std::filesystem::path outputPath = std::filesystem::path("tests") / outputFilename;
     Simulator::dumpCSV(graph, outputPath.string());
 
@@ -448,17 +451,17 @@ void runDatasetRegressionCase(const std::filesystem::path& datasetDir, const std
 }
 
 void test_bench2_prefix_dataset_regression() {
-    runDatasetRegressionCase("bench 2/prefix", "bench2_prefix_regression.csv");
+    runDatasetRegressionCase("bench/prefix", "bench_prefix_regression.csv");
     std::cout << "✅ test_bench2_prefix_dataset_regression passed\n";
 }
 
 void test_bench2_many_dataset_regression() {
-    runDatasetRegressionCase("bench 2/many", "bench2_many_regression.csv");
+    runDatasetRegressionCase("bench/many", "bench_many_regression.csv");
     std::cout << "✅ test_bench2_many_dataset_regression passed\n";
 }
 
 void test_bench2_subprefix_dataset_regression() {
-    runDatasetRegressionCase("bench 2/subprefix", "bench2_subprefix_regression.csv");
+    runDatasetRegressionCase("bench/subprefix", "bench_subprefix_regression.csv");
     std::cout << "✅ test_bench2_subprefix_dataset_regression passed\n";
 }
 

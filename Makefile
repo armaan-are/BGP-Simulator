@@ -63,9 +63,9 @@ test: test_runner
 
 test_many: $(TARGET)
 	mkdir -p tests
-	./$(TARGET) "bench 2/many" tests/bench2_many_regression.csv
-	bash "bench 2/compare_output.sh" "bench 2/many/ribs.csv" tests/bench2_many_regression.csv
-	rm -f tests/bench2_many_regression.csv
+	./$(TARGET) "bench/many" tests/bench_many_regression.csv
+	bash "bench/compare_output.sh" "bench/many/ribs.csv" tests/bench_many_regression.csv
+	rm -f tests/bench_many_regression.csv
 
 # =========================
 # CLEAN
