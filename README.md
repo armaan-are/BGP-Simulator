@@ -1,155 +1,169 @@
 # BGP Simulator
 
-This project is a C++ BGP routing simulator for a CAIDA-style AS relationship graph. It builds the AS topology, applies ROV policy to selected ASNs, propagates announcements under valley-free routing, and writes each AS's final local RIB to a CSV file.
+A C++23 BGP routing simulator for CAIDA-style AS relationship graphs.
 
-## What You Actually Run
+It:
 
-The executable is `./simulator`.
+- builds an AS graph from CAIDA relationship data
+- loads seeded announcements from `anns.csv`
+- enables ROV for ASNs listed in `rov_asns.csv`
+- computes final valley-free routes
+- writes local RIB results to CSV
 
-It supports exactly two CLI forms:
+The current CLI path uses the optimized dense simulator, so the normal way to run the program is already the fast path.
+
+## What Matters For This Project
+
+The assignment in `instructions.txt` effectively constrains the simulator to:
+
+- preserve correct BGP preference ordering: customer > peer > provider
+- break ties by shortest AS path, then lowest next-hop ASN
+- apply ROV by dropping `rov_invalid=True` announcements at ROV-enabled ASes
+- propagate routes up, then across one peer hop, then down
+- detect provider/customer cycles and exit cleanly
+- stay within 2 CPUs and 8 GB RAM for speed testing
+- produce output equivalent to the provided `ribs.csv`
+
+All performance notes in this repo assume those rules stay unchanged.
+
+## Quick Start
+
+Requirements:
+
+- `g++` with C++23 support
+- `make`
+- `bash`
+
+Build the optimized binary:
+
+```bash
+make release
+```
+
+Run on a dataset directory:
+
+```bash
+./simulator "bench/prefix" prefix_output.csv
+```
+
+Verify the output:
+
+```bash
+bash compare_output.sh "bench/prefix/ribs.csv" prefix_output.csv
+```
+
+Run unit and regression tests:
+
+```bash
+make test
+make test_many
+```
+
+Run the benchmark helper:
+
+```bash
+./benchmark.sh
+./benchmark.sh prefix
+./benchmark.sh many subprefix
+```
+
+## CLI
+
+Supported forms:
 
 ```bash
 ./simulator <dataset_dir> [output_csv]
 ./simulator <graph_file> <anns.csv> <rov_asns.csv> [output_csv]
 ```
 
-If you omit `output_csv`, the program writes to `ribs.csv`.
+If `output_csv` is omitted, the program writes to `ribs.csv`.
 
-## Quick Start
+When you pass a dataset directory, the loader automatically uses:
 
-From the project root:
-
-```bash
-make all
-./simulator "bench 2/prefix" prefix_output.csv
-```
-
-That is the simplest verified way to run the simulator in this repo.
-
-To check the output against the provided expected file:
-
-```bash
-bash "bench 2/compare_output.sh" "bench 2/prefix/ribs.csv" prefix_output.csv
-```
-
-## Build
-
-Requirements:
-
-- `g++` with C++23 support
-- `make`
-- `bash` if you want to use the comparison script
-
-Build the simulator:
-
-```bash
-make all
-```
-
-Clean build artifacts:
-
-```bash
-make clean
-```
-
-Rebuild from scratch:
-
-```bash
-make rebuild
-```
-
-## Run Modes
-
-### 1. Run Using a Dataset Directory
-
-Use this when you have a folder containing:
-
+- the newest `CAIDAASGraphCollector_*.txt` file in that directory
 - `anns.csv`
 - `rov_asns.csv`
-- one or more files named `CAIDAASGraphCollector_*.txt`
 
-Example:
-
-```bash
-./simulator "bench 2/prefix" prefix_output.csv
-./simulator "bench 2/subprefix" subprefix_output.csv
-./simulator "bench 2/many" many_output.csv
-```
-
-Behavior:
-
-- the simulator looks inside the directory for `anns.csv`
-- it looks inside the directory for `rov_asns.csv`
-- it picks the lexicographically latest `CAIDAASGraphCollector_*.txt`
-- it writes results to the output file you pass, or `ribs.csv` if omitted
-
-So this command:
+Examples:
 
 ```bash
-./simulator "bench 2/prefix"
-```
-
-will create:
-
-```text
-ribs.csv
-```
-
-in the project root.
-
-### 2. Run Using Explicit Files
-
-Use this when you want to point at each input file directly:
-
-```bash
+./simulator "bench/prefix"
+./simulator "bench/prefix" prefix_output.csv
 ./simulator graph.txt anns.csv rov_asns.csv output.csv
 ```
 
-Example shape:
+## Timing And Benchmarking
+
+Enable timing output with:
 
 ```bash
-./simulator data/as_graph.txt path/to/anns.csv path/to/rov_asns.csv output.csv
+SIMULATOR_TIMING=1 ./simulator "bench/prefix" prefix_output.csv
 ```
 
-## Input File Formats
+This prints stage timings to `stderr` and total elapsed time to `stdout`.
+
+`benchmark.sh` builds the release binary, runs one or more benchmark datasets, verifies the output, and prints the timing breakdown.
+
+## Build Targets
+
+Useful targets:
+
+```bash
+make release
+make debug
+make test
+make test_many
+make clean
+make rebuild
+```
+
+The release build uses:
+
+- `-O3`
+- `-ffast-math`
+- `-march=native`
+- `-mtune=native`
+- `-flto`
+- `-fno-rtti`
+- `-DNDEBUG`
+
+## Input Formats
 
 ### Graph File
 
-The graph parser accepts either whitespace-delimited lines like:
+The parser accepts either whitespace-delimited rows:
 
 ```text
 1 2 -1
 3 4 0
 ```
 
-or CAIDA pipe-delimited lines like:
+or CAIDA pipe-delimited rows:
 
 ```text
 1|2|-1|bgp
 3|4|0|bgp
 ```
 
-Supported relationship values:
+Relationship values:
 
 - `-1`: provider to customer
 - `0`: peer to peer
 
-Comment lines starting with `#` are ignored.
+Lines beginning with `#` are ignored.
 
 ### Announcements CSV
 
-The announcements file should have three columns:
+Accepted headers:
 
 ```csv
 seed_asn,prefix,rov_invalid
 ```
 
-Example:
+or:
 
 ```csv
-seed_asn,prefix,rov_invalid
-25,1.2.0.0/16,True
-27,1.2.0.0/16,False
+asn,prefix,rov_invalid
 ```
 
 Accepted boolean values for `rov_invalid`:
@@ -161,70 +175,105 @@ Accepted boolean values for `rov_invalid`:
 - `1`
 - `0`
 
-The loader accepts either `seed_asn,prefix,rov_invalid` or `asn,prefix,rov_invalid`.
+The loader supports both IPv4 and IPv6 prefix strings.
 
 ### ROV ASN File
 
-This file contains one ASN per line:
+This file contains one ASN per line. Each listed ASN is treated as ROV-enabled.
 
-```text
-174
-43
-68
-27
+## Output Format
+
+The simulator writes:
+
+```csv
+asn,prefix,as_path
 ```
 
-Each listed ASN gets ROV enabled and drops invalid announcements.
+Single-element paths intentionally keep the trailing comma so the output remains equivalent to the benchmark files.
 
-## Output
+## Exit Behavior
 
-The simulator writes a CSV with:
+The program currently uses:
 
-- `asn`
-- `prefix`
-- `as_path`
+- exit code `1` for parse or input errors
+- exit code `2` for provider/customer cycle detection
+- exit code `3` for CLI usage errors
 
-Example:
+## How The Fast Path Works
 
-```text
-1,1.2.0.0/16,"(1, 11537, 10886, 27)"
-25,1.2.3.0/24,"(25,)"
-```
+At a high level:
 
-Single-element paths intentionally include the trailing comma to match the benchmark format.
+1. `DatasetLoader` resolves the graph, announcements, and ROV inputs.
+2. `Parser` reads the CAIDA graph, using `mmap` and chunked parsing for large files.
+3. `Graph` builds dense ASN lookup structures and computes propagation ranks.
+4. `Simulator::runFast` converts the graph into dense node arrays.
+5. Each prefix is simulated independently using integer-indexed route tables.
+6. Output is pre-sized, memory-mapped, and formatted in parallel.
 
-## Tests
+This separates the correctness-facing object model from the throughput-oriented simulation path.
 
-Run the full regression suite with:
+## Current Performance-Oriented Design Choices
+
+The current code already includes these important speedups:
+
+- release build defaults tuned for optimized native execution
+- direct ASN indexing in addition to hashed node lookup
+- raw-pointer adjacency lists instead of shared ownership wrappers
+- parse-first, build-second graph loading
+- memory-mapped graph input
+- chunked parallel graph parsing
+- degree counting plus adjacency pre-reservation
+- prefix interning to compact integer IDs
+- vector-based local RIB and receive-queue storage
+- active-prefix tracking instead of full rescans
+- dirty-prefix export lists for propagation phases
+- epoch-based deduplication of queued prefixes
+- pre-reserved policy storage after prefix count is known
+- dense integer-based fast simulation path
+- prefix-level parallelism in the fast simulator
+- reusable peer-phase snapshot buffers
+- precomputed output text fragments and byte counts
+- memory-mapped CSV output
+- parallel CSV formatting
+- `std::to_chars` for integer formatting
+
+## Repository Map
+
+- [src/main.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/main.cpp): CLI entrypoint and timing output
+- [src/Simulator.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/Simulator.cpp): dense fast simulation and CSV writing
+- [src/Graph.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/Graph.cpp): graph construction, hierarchy building, classic propagation support
+- [src/parser.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/parser.cpp): CAIDA graph parsing
+- [src/DatasetLoader.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/DatasetLoader.cpp): dataset resolution and CSV/text loading
+- [src/tests.cpp](/Users/arm44n/Documents/school/3150/BGP%20Simulator/src/tests.cpp): unit and regression tests
+- [benchmark.sh](/Users/arm44n/Documents/school/3150/BGP%20Simulator/benchmark.sh): benchmark helper
+- [compare_output.sh](/Users/arm44n/Documents/school/3150/BGP%20Simulator/compare_output.sh): output comparison helper
+- [instructions.txt](/Users/arm44n/Documents/school/3150/BGP%20Simulator/instructions.txt): assignment specification
+
+## Optimization Backlog
+
+For ideas beyond the optimizations already implemented, see [OPTIMIZATION_IDEAS.md](/Users/arm44n/Documents/school/3150/BGP%20Simulator/OPTIMIZATION_IDEAS.md).
+
+That document lists 200 possible speedup ideas filtered to stay compatible with `instructions.txt`:
+
+- exact output must remain equivalent
+- semantics for valley-free routing and ROV must stay intact
+- ideas must fit within the 2 CPU and 8 GB RAM grading limits
+
+## Recommended Workflow
+
+For correctness:
 
 ```bash
 make test
+make test_many
 ```
 
-That suite includes:
-
-- focused unit/system tests for parsing, graph ranking, propagation rules, loop rejection, and ROV behavior
-- end-to-end regressions against the professor-provided `bench 2/prefix`, `bench 2/many`, and `bench 2/subprefix` datasets
-
-If you only want to rebuild the test binary without running it:
+For performance work:
 
 ```bash
-make test_runner
+make release
+SIMULATOR_TIMING=1 ./simulator "bench/many" many_output.csv
+bash compare_output.sh "bench/many/ribs.csv" many_output.csv
 ```
 
-## Verified Commands In This Repo
-
-These commands were verified against the current checkout:
-
-```bash
-make all
-make test
-./simulator "bench 2/prefix" prefix_output.csv
-bash "bench 2/compare_output.sh" "bench 2/prefix/ribs.csv" prefix_output.csv
-```
-
-## Notes
-
-- `make run` is not very useful here because `./simulator` requires command-line arguments.
-- The benchmark datasets live under `bench 2/`.
-- The program exits with an error if it detects a provider/customer cycle in the graph.
+Only keep an optimization if it preserves the same routing decisions and output format.

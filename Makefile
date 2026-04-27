@@ -2,7 +2,10 @@
 CXX = g++
 
 # Flags
-CXXFLAGS = -std=c++23 -Wall -g -Iinclude
+DEBUG_CXXFLAGS = -std=c++23 -Wall -g -Iinclude
+RELEASE_CXXFLAGS = -std=c++23 -Wall -O3 -ffast-math -march=native -mtune=native -flto -fno-rtti -DNDEBUG -Iinclude
+CXXFLAGS ?= $(RELEASE_CXXFLAGS)
+TEST_CXXFLAGS ?= $(DEBUG_CXXFLAGS)
 
 # Target
 TARGET = simulator
@@ -16,7 +19,13 @@ SRC = $(filter-out $(SRC_DIR)/tests.cpp, $(wildcard $(SRC_DIR)/*.cpp))
 OBJ = $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(SRC))
 
 # Default target
-all: $(TARGET)
+all: release
+
+release: CXXFLAGS = $(RELEASE_CXXFLAGS)
+release: clean $(TARGET)
+
+debug: CXXFLAGS = $(DEBUG_CXXFLAGS)
+debug: clean $(TARGET)
 
 # Link main program
 $(TARGET): $(OBJ)
@@ -40,17 +49,25 @@ print:
 # TEST BUILD
 # =========================
 
-TEST_OBJ = build/AS.o build/BGP.o build/DatasetLoader.o build/Graph.o build/ROV.o build/Simulator.o build/parser.o build/tests.o
+TEST_BUILD_DIR = build/test
+TEST_SRC = $(filter-out $(SRC_DIR)/main.cpp, $(wildcard $(SRC_DIR)/*.cpp))
+TEST_OBJ = $(patsubst $(SRC_DIR)/%.cpp,$(TEST_BUILD_DIR)/%.o,$(TEST_SRC))
 
-build/tests.o: src/tests.cpp
-	mkdir -p build
-	$(CXX) $(CXXFLAGS) -c src/tests.cpp -o build/tests.o
+$(TEST_BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp
+	mkdir -p $(TEST_BUILD_DIR)
+	$(CXX) $(TEST_CXXFLAGS) -c $< -o $@
 
 test_runner: $(TEST_OBJ)
-	$(CXX) $(CXXFLAGS) $(TEST_OBJ) -o test_runner
+	$(CXX) $(TEST_CXXFLAGS) $(TEST_OBJ) -o test_runner
 
 test: test_runner
 	./test_runner
+
+test_many: $(TARGET)
+	mkdir -p tests
+	./$(TARGET) "bench/many" tests/bench_many_regression.csv
+	bash "bench/compare_output.sh" "bench/many/ribs.csv" tests/bench_many_regression.csv
+	rm -f tests/bench_many_regression.csv
 
 # =========================
 # CLEAN

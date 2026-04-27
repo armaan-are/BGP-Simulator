@@ -1,27 +1,106 @@
 #include "Graph.h"
+#include "Parser.h"
 #include <algorithm>
+#include <cstdint>
 #include <queue>
+#include <thread>
 #include <vector>
 
-std::shared_ptr<AS> Graph::getOrCreateAS(int asn) {
+namespace {
+constexpr std::size_t PARALLEL_MIN_WORK_ITEMS = 512;
+
+unsigned int availableWorkerCount() {
+    const unsigned int hardwareThreads = std::thread::hardware_concurrency();
+    return hardwareThreads == 0 ? 1u : hardwareThreads;
+}
+
+template <typename NodePtrCollection, typename Func>
+void parallelForNodes(const NodePtrCollection& nodes, Func&& func) {
+    const std::size_t count = nodes.size();
+    if (count < PARALLEL_MIN_WORK_ITEMS) {
+        for (AS* node : nodes) {
+            func(node);
+        }
+        return;
+    }
+
+    const unsigned int workerCount = std::min<unsigned int>(
+        availableWorkerCount(),
+        static_cast<unsigned int>((count + PARALLEL_MIN_WORK_ITEMS - 1) / PARALLEL_MIN_WORK_ITEMS)
+    );
+    if (workerCount < 2) {
+        for (AS* node : nodes) {
+            func(node);
+        }
+        return;
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount - 1);
+
+    const std::size_t chunkSize = (count + workerCount - 1) / workerCount;
+    for (unsigned int worker = 1; worker < workerCount; ++worker) {
+        const std::size_t begin = worker * chunkSize;
+        if (begin >= count) {
+            break;
+        }
+        const std::size_t end = std::min(count, begin + chunkSize);
+        workers.emplace_back([&, begin, end]() {
+            for (std::size_t i = begin; i < end; ++i) {
+                func(nodes[i]);
+            }
+        });
+    }
+
+    const std::size_t mainEnd = std::min(count, chunkSize);
+    for (std::size_t i = 0; i < mainEnd; ++i) {
+        func(nodes[i]);
+    }
+
+    for (auto& worker : workers) {
+        worker.join();
+    }
+}
+}
+
+Graph::Graph() {
+    nodes.reserve(131072);
+    directAsnIndex.resize(300000, nullptr);
+    prefixToId.reserve(64);
+    idToPrefix.reserve(64);
+}
+
+AS* Graph::getOrCreateAS(int asn) {
+    if (asn >= 0) {
+        const std::size_t index = static_cast<std::size_t>(asn);
+        if (index >= directAsnIndex.size()) {
+            directAsnIndex.resize(std::max(directAsnIndex.size() * 2, index + 1), nullptr);
+        } else if (directAsnIndex[index] != nullptr) {
+            return directAsnIndex[index];
+        }
+    }
+
     auto [it, inserted] = nodes.try_emplace(asn, nullptr);
     if (inserted) {
-        it->second = std::make_shared<AS>(asn);
+        it->second = std::make_unique<AS>(asn);
     }
-    return it->second;
+    if (asn >= 0) {
+        directAsnIndex[static_cast<std::size_t>(asn)] = it->second.get();
+    }
+    return it->second.get();
 }
 
 void Graph::addProviderCustomer(int provider, int customer) {
-    auto p = getOrCreateAS(provider);
-    auto c = getOrCreateAS(customer);
+    AS* p = getOrCreateAS(provider);
+    AS* c = getOrCreateAS(customer);
 
     p->customers.push_back(c);
     c->providers.push_back(p);
 }
 
 void Graph::addPeer(int as1, int as2) {
-    auto a = getOrCreateAS(as1);
-    auto b = getOrCreateAS(as2);
+    AS* a = getOrCreateAS(as1);
+    AS* b = getOrCreateAS(as2);
 
     a->peers.push_back(b);
     b->peers.push_back(a);
@@ -37,28 +116,31 @@ bool exportToProviderOrPeer(const Announcement& announcement) {
         || announcement.recv_relationship == Relationship::ORIGIN;
 }
 
-void exportAnnouncements(
-    const std::shared_ptr<AS>& source,
-    const std::vector<std::weak_ptr<AS>>& neighbors,
+void exportSelectedAnnouncements(
+    const AS* source,
+    const std::vector<PrefixId>& prefixes,
+    const std::vector<AS*>& neighbors,
     Relationship relationshipSeenByNeighbor,
     bool (*shouldExport)(const Announcement&)
 ) {
-    const LocalRib& localRib = source->policy->getLocalRib();
-    for (const auto& weakNeighbor : neighbors) {
-        auto neighbor = weakNeighbor.lock();
-        if (!neighbor) {
-            continue;
-        }
+    if (prefixes.empty() || neighbors.empty()) {
+        return;
+    }
 
-        for (const auto& [prefix, announcement] : localRib) {
-            if (!shouldExport(announcement)) {
+    for (AS* neighbor : neighbors) {
+        for (const PrefixId prefix : prefixes) {
+            const Announcement* announcement = source->policy->getRoute(prefix);
+            if (announcement == nullptr) {
+                continue;
+            }
+            if (!shouldExport(*announcement)) {
                 continue;
             }
 
-            Announcement forwarded = announcement;
+            Announcement forwarded = *announcement;
             forwarded.next_hop_asn = source->asn;
             forwarded.recv_relationship = relationshipSeenByNeighbor;
-            neighbor->policy->enqueueAnnouncement(forwarded);
+            neighbor->policy->enqueueAnnouncement(prefix, std::move(forwarded));
         }
     }
 }
@@ -68,129 +150,300 @@ bool alwaysExport(const Announcement&) {
 }
 }
 
-bool Graph::hasCycle() {
-    std::unordered_map<int, std::size_t> indegree;
-    indegree.reserve(nodes.size());
-
-    std::queue<std::shared_ptr<AS>> ready;
-
-    for (const auto& [asn, node] : nodes) {
-        indegree.emplace(asn, node->providers.size());
-        if (node->providers.empty()) {
-            ready.push(node);
-        }
+PrefixId Graph::getOrCreatePrefixId(const std::string& prefix) {
+    auto [it, inserted] = prefixToId.try_emplace(prefix, static_cast<PrefixId>(idToPrefix.size()));
+    if (inserted) {
+        idToPrefix.push_back(prefix);
     }
-
-    std::size_t visitedCount = 0;
-
-    while (!ready.empty()) {
-        auto node = ready.front();
-        ready.pop();
-        ++visitedCount;
-
-        for (const auto& weakCustomer : node->customers) {
-            auto customer = weakCustomer.lock();
-            if (!customer) {
-                continue;
-            }
-
-            auto indegreeIt = indegree.find(customer->asn);
-            if (indegreeIt == indegree.end() || indegreeIt->second == 0) {
-                continue;
-            }
-
-            --indegreeIt->second;
-            if (indegreeIt->second == 0) {
-                ready.push(customer);
-            }
-        }
-    }
-
-    return visitedCount != nodes.size();
+    return it->second;
 }
 
-std::vector<std::vector<std::shared_ptr<AS>>> Graph::flattenGraph() const {
-    std::queue<std::shared_ptr<AS>> q;
+std::optional<PrefixId> Graph::findPrefixId(const std::string& prefix) const {
+    const auto it = prefixToId.find(prefix);
+    if (it == prefixToId.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+const std::string& Graph::getPrefix(PrefixId prefixId) const {
+    return idToPrefix.at(static_cast<std::size_t>(prefixId));
+}
+
+std::size_t Graph::prefixCount() const {
+    return idToPrefix.size();
+}
+
+std::size_t Graph::providerCustomerEdgeCount() const {
+    return providerCustomerEdgeCount_;
+}
+
+std::size_t Graph::peerEdgeCount() const {
+    return peerEdgeCount_;
+}
+
+void Graph::reservePolicyStorage() {
+    const std::size_t prefixes = prefixCount();
+    std::vector<AS*> allNodes;
+    allNodes.reserve(nodes.size());
     for (const auto& [asn, node] : nodes) {
+        (void)asn;
+        allNodes.push_back(node.get());
+    }
+
+    parallelForNodes(allNodes, [prefixes](AS* node) {
+        node->policy->reserveForPrefixes(prefixes);
+    });
+}
+
+namespace {
+void sortAndDeduplicateNeighbors(std::vector<AS*>& neighbors) {
+    std::sort(neighbors.begin(), neighbors.end(), [](const AS* left, const AS* right) {
+        return left->asn < right->asn;
+    });
+    neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+}
+
+bool buildHierarchyRanks(
+    const std::unordered_map<int, std::unique_ptr<AS>>& nodes,
+    std::vector<std::vector<AS*>>* ranks
+) {
+    std::vector<AS*> allNodes;
+    allNodes.reserve(nodes.size());
+    for (const auto& [asn, node] : nodes) {
+        (void)asn;
         node->rank = -1;
+        node->denseIndex = static_cast<int>(allNodes.size());
+        allNodes.push_back(node.get());
+    }
+
+    std::vector<std::size_t> pendingCustomers(allNodes.size(), 0);
+    std::vector<AS*> queue;
+    queue.reserve(allNodes.size());
+    for (AS* node : allNodes) {
+        pendingCustomers[static_cast<std::size_t>(node->denseIndex)] = node->customers.size();
         if (node->customers.empty()) {
             node->rank = 0;
-            q.push(node);
+            queue.push_back(node);
         }
     }
 
     int maxRank = 0;
+    std::size_t queueIndex = 0;
+    while (queueIndex < queue.size()) {
+        AS* node = queue[queueIndex++];
 
-    while (!q.empty()) {
-        auto node = q.front();
-        q.pop();
-
-        for (const auto& weakProvider : node->providers) {
-            auto provider = weakProvider.lock();
-            if (!provider) {
-                continue;
-            }
-
+        for (AS* provider : node->providers) {
             if (node->rank + 1 > provider->rank) {
                 provider->rank = node->rank + 1;
                 maxRank = std::max(maxRank, provider->rank);
-                q.push(provider);
+            }
+
+            std::size_t& remainingCustomers = pendingCustomers[static_cast<std::size_t>(provider->denseIndex)];
+            if (remainingCustomers == 0) {
+                continue;
+            }
+            --remainingCustomers;
+            if (remainingCustomers == 0) {
+                queue.push_back(provider);
             }
         }
     }
 
-    std::vector<std::vector<std::shared_ptr<AS>>> ranks(maxRank + 1);
-    for (const auto& [asn, node] : nodes) {
-        if (node->rank < 0) {
-            node->rank = 0;
-        }
-        ranks[node->rank].push_back(node);
+    if (queue.size() != allNodes.size()) {
+        return false;
     }
 
+    if (ranks == nullptr) {
+        return true;
+    }
+
+    ranks->assign(static_cast<std::size_t>(maxRank + 1), {});
+    for (auto& rankNodes : *ranks) {
+        rankNodes.reserve(allNodes.size() / std::max<std::size_t>(1, ranks->size()));
+    }
+    for (AS* node : allNodes) {
+        (*ranks)[static_cast<std::size_t>(node->rank)].push_back(node);
+    }
+    return true;
+}
+}
+
+void Graph::finalizeTopology() {
+    std::vector<AS*> allNodes;
+    allNodes.reserve(nodes.size());
+    for (const auto& [asn, node] : nodes) {
+        (void)asn;
+        allNodes.push_back(node.get());
+    }
+
+    parallelForNodes(allNodes, [](AS* node) {
+        sortAndDeduplicateNeighbors(node->providers);
+        sortAndDeduplicateNeighbors(node->customers);
+        sortAndDeduplicateNeighbors(node->peers);
+    });
+
+    providerCustomerEdgeCount_ = 0;
+    peerEdgeCount_ = 0;
+    for (AS* node : allNodes) {
+        providerCustomerEdgeCount_ += node->customers.size();
+        peerEdgeCount_ += node->peers.size();
+    }
+    peerEdgeCount_ /= 2;
+}
+
+void Graph::buildFromParsedData(const ParsedGraphData& parsedData) {
+    const std::size_t asnCount = static_cast<std::size_t>(std::max(parsedData.maxAsn, 0)) + 1;
+    if (asnCount > directAsnIndex.size()) {
+        directAsnIndex.resize(asnCount, nullptr);
+    }
+
+    std::vector<unsigned char> present(asnCount, 0);
+    std::vector<std::uint32_t> providerCounts(asnCount, 0);
+    std::vector<std::uint32_t> customerCounts(asnCount, 0);
+    std::vector<std::uint32_t> peerCounts(asnCount, 0);
+    std::vector<int> presentAsns;
+    presentAsns.reserve(std::min<std::size_t>(
+        asnCount,
+        (parsedData.providerCustomerEdges.size() + parsedData.peerEdges.size()) * 2
+    ));
+
+    auto markPresent = [&](int asn) {
+        const std::size_t index = static_cast<std::size_t>(asn);
+        if (present[index] == 0) {
+            present[index] = 1;
+            presentAsns.push_back(asn);
+        }
+    };
+
+    for (const auto& [provider, customer] : parsedData.providerCustomerEdges) {
+        markPresent(provider);
+        markPresent(customer);
+        ++customerCounts[static_cast<std::size_t>(provider)];
+        ++providerCounts[static_cast<std::size_t>(customer)];
+    }
+    for (const auto& [left, right] : parsedData.peerEdges) {
+        markPresent(left);
+        markPresent(right);
+        ++peerCounts[static_cast<std::size_t>(left)];
+        ++peerCounts[static_cast<std::size_t>(right)];
+    }
+
+    nodes.reserve(std::max(nodes.size(), presentAsns.size()));
+    for (const int asn : presentAsns) {
+        const std::size_t index = static_cast<std::size_t>(asn);
+        if (directAsnIndex[index] != nullptr) {
+            continue;
+        }
+        auto [it, inserted] = nodes.try_emplace(asn, nullptr);
+        if (inserted) {
+            it->second = std::make_unique<AS>(asn);
+        }
+        AS* node = it->second.get();
+        node->providers.reserve(providerCounts[index]);
+        node->customers.reserve(customerCounts[index]);
+        node->peers.reserve(peerCounts[index]);
+        directAsnIndex[index] = node;
+    }
+
+    for (const auto& [provider, customer] : parsedData.providerCustomerEdges) {
+        AS* p = directAsnIndex[static_cast<std::size_t>(provider)];
+        AS* c = directAsnIndex[static_cast<std::size_t>(customer)];
+        p->customers.push_back(c);
+        c->providers.push_back(p);
+    }
+
+    for (const auto& [left, right] : parsedData.peerEdges) {
+        AS* a = directAsnIndex[static_cast<std::size_t>(left)];
+        AS* b = directAsnIndex[static_cast<std::size_t>(right)];
+        a->peers.push_back(b);
+        b->peers.push_back(a);
+    }
+}
+
+bool Graph::hasCycle() {
+    return !buildHierarchyRanks(nodes, nullptr);
+}
+
+bool Graph::buildHierarchy(std::vector<std::vector<AS*>>& ranks) const {
+    return buildHierarchyRanks(nodes, &ranks);
+}
+
+std::vector<std::vector<AS*>> Graph::flattenGraph() const {
+    std::vector<std::vector<AS*>> ranks;
+    (void)buildHierarchy(ranks);
     return ranks;
 }
 
 void Graph::seedGraph(int asn, const std::string& prefix, bool rovInvalid) {
-    auto node = getOrCreateAS(asn);
+    AS* node = getOrCreateAS(asn);
+    const PrefixId prefixId = getOrCreatePrefixId(prefix);
 
     Announcement ann;
-    ann.prefix = prefix;
-    ann.as_path = {asn};
+    ann.as_path = makePathData({asn});
     ann.next_hop_asn = asn;
     ann.recv_relationship = Relationship::ORIGIN;
     ann.rov_invalid = rovInvalid;
 
-    node->policy->storeAnnouncement(ann);
+    node->policy->storeAnnouncement(prefixId, std::move(ann));
 }
 
-void Graph::propagate(const std::vector<std::vector<std::shared_ptr<AS>>>& ranks) {
+void Graph::propagate(const std::vector<std::vector<AS*>>& ranks) {
+    std::vector<AS*> allNodes;
+    allNodes.reserve(nodes.size());
+    for (const auto& [asn, node] : nodes) {
+        (void)asn;
+        allNodes.push_back(node.get());
+    }
+
     for (const auto& rank : ranks) {
-        for (const auto& node : rank) {
+        parallelForNodes(rank, [](AS* node) {
             node->policy->processReceived(node->asn);
-        }
+        });
 
-        for (const auto& node : rank) {
-            exportAnnouncements(node, node->providers, Relationship::CUSTOMER, exportToProviderOrPeer);
+        for (AS* node : rank) {
+            exportSelectedAnnouncements(
+                node,
+                node->policy->getPhaseDirtyPrefixes(),
+                node->providers,
+                Relationship::CUSTOMER,
+                exportToProviderOrPeer
+            );
+            node->policy->clearPhaseDirtyPrefixes();
         }
     }
 
     for (const auto& [asn, node] : nodes) {
         (void)asn;
-        exportAnnouncements(node, node->peers, Relationship::PEER, exportToProviderOrPeer);
+        exportSelectedAnnouncements(
+            node.get(),
+            node->policy->getPeerExportPrefixes(),
+            node->peers,
+            Relationship::PEER,
+            exportToProviderOrPeer
+        );
+        node->policy->clearPeerExportPrefixes();
     }
 
-    for (const auto& [asn, node] : nodes) {
-        (void)asn;
+    parallelForNodes(allNodes, [](AS* node) {
         node->policy->processReceived(node->asn);
-    }
+    });
 
     for (auto rankIt = ranks.rbegin(); rankIt != ranks.rend(); ++rankIt) {
-        for (const auto& node : *rankIt) {
+        parallelForNodes(*rankIt, [](AS* node) {
             node->policy->processReceived(node->asn);
-        }
+        });
 
-        for (const auto& node : *rankIt) {
-            exportAnnouncements(node, node->customers, Relationship::PROVIDER, alwaysExport);
+        for (AS* node : *rankIt) {
+            exportSelectedAnnouncements(
+                node,
+                node->policy->getCustomerExportPrefixes(),
+                node->customers,
+                Relationship::PROVIDER,
+                alwaysExport
+            );
+            node->policy->clearCustomerExportPrefixes();
+            node->policy->clearPhaseDirtyPrefixes();
         }
     }
 }

@@ -2,7 +2,7 @@
 #include <cassert>
 #include <fstream>
 #include <cstdio>
-#include <deque>
+#include <chrono>
 #include <cctype>
 #include <filesystem>
 #include <algorithm>
@@ -13,6 +13,18 @@
 #include "ROV.h"
 #include "DatasetLoader.h"
 #include "Simulator.h"
+
+namespace {
+std::vector<int> pathFromCurrentToOrigin(const Announcement& ann) {
+    return std::vector<int>(ann.as_path->path.rbegin(), ann.as_path->path.rend());
+}
+
+const Announcement& requireRoute(const Policy& policy, PrefixId prefixId) {
+    const Announcement* route = policy.getRoute(prefixId);
+    assert(route != nullptr);
+    return *route;
+}
+}
 
 // =========================
 // Test 1: Basic Graph Build
@@ -84,8 +96,9 @@ void test_parser() {
     }
 
     Graph g;
-
-    Parser::parseFile(filename, g);
+    const ParsedGraphData parsed = Parser::parseFile(filename);
+    g.buildFromParsedData(parsed);
+    g.finalizeTopology();
 
     assert(!g.nodes.empty());
     assert(g.nodes.size() == 4);
@@ -108,8 +121,8 @@ void test_peer_symmetry() {
     assert(g.nodes[10]->peers.size() == 1);
     assert(g.nodes[20]->peers.size() == 1);
 
-    assert(g.nodes[10]->peers[0].lock()->asn == 20);
-    assert(g.nodes[20]->peers[0].lock()->asn == 10);
+    assert(g.nodes[10]->peers[0]->asn == 20);
+    assert(g.nodes[20]->peers[0]->asn == 10);
 
     std::cout << "✅ test_peer_symmetry passed\n";
 }
@@ -141,7 +154,9 @@ void test_pipe_delimited_parser() {
     }
 
     Graph g;
-    Parser::parseFile(filename, g);
+    const ParsedGraphData parsed = Parser::parseFile(filename);
+    g.buildFromParsedData(parsed);
+    g.finalizeTopology();
 
     assert(g.nodes.size() == 3);
     assert(g.nodes[11]->customers.size() == 1);
@@ -179,15 +194,14 @@ void test_seed_graph_stores_origin_announcement() {
 
     g.getOrCreateAS(1);
     g.seedGraph(1, "1.2.0.0/16");
+    const PrefixId prefixId = *g.findPrefixId("1.2.0.0/16");
 
-    const auto& rib = g.nodes[1]->policy->getLocalRib();
-    assert(rib.count("1.2.0.0/16") == 1);
-
-    const Announcement& ann = rib.at("1.2.0.0/16");
+    assert(g.nodes[1]->policy->hasRoute(prefixId));
+    const Announcement& ann = requireRoute(*g.nodes[1]->policy, prefixId);
     assert(ann.next_hop_asn == 1);
     assert(ann.recv_relationship == Relationship::ORIGIN);
-    assert(ann.as_path.size() == 1);
-    assert(ann.as_path.front() == 1);
+    assert(ann.as_path->path.size() == 1);
+    assert(ann.as_path->path.back() == 1);
 
     std::cout << "✅ test_seed_graph_stores_origin_announcement passed\n";
 }
@@ -204,44 +218,39 @@ void test_propagation_up_across_down() {
     auto ranks = g.flattenGraph();
     g.seedGraph(30, "1.2.0.0/16");
     g.propagate(ranks);
+    const PrefixId prefixId = *g.findPrefixId("1.2.0.0/16");
 
-    const auto& rib20 = g.nodes[20]->policy->getLocalRib();
-    const auto& rib10 = g.nodes[10]->policy->getLocalRib();
-    const auto& rib50 = g.nodes[50]->policy->getLocalRib();
-    const auto& rib60 = g.nodes[60]->policy->getLocalRib();
-    const auto& rib40 = g.nodes[40]->policy->getLocalRib();
+    assert(g.nodes[20]->policy->hasRoute(prefixId));
+    assert(g.nodes[10]->policy->hasRoute(prefixId));
+    assert(g.nodes[50]->policy->hasRoute(prefixId));
+    assert(g.nodes[60]->policy->hasRoute(prefixId));
+    assert(g.nodes[40]->policy->hasRoute(prefixId));
 
-    assert(rib20.count("1.2.0.0/16") == 1);
-    assert(rib10.count("1.2.0.0/16") == 1);
-    assert(rib50.count("1.2.0.0/16") == 1);
-    assert(rib60.count("1.2.0.0/16") == 1);
-    assert(rib40.count("1.2.0.0/16") == 1);
-
-    const Announcement& ann20 = rib20.at("1.2.0.0/16");
-    const Announcement& ann10 = rib10.at("1.2.0.0/16");
-    const Announcement& ann50 = rib50.at("1.2.0.0/16");
-    const Announcement& ann60 = rib60.at("1.2.0.0/16");
-    const Announcement& ann40 = rib40.at("1.2.0.0/16");
+    const Announcement& ann20 = requireRoute(*g.nodes[20]->policy, prefixId);
+    const Announcement& ann10 = requireRoute(*g.nodes[10]->policy, prefixId);
+    const Announcement& ann50 = requireRoute(*g.nodes[50]->policy, prefixId);
+    const Announcement& ann60 = requireRoute(*g.nodes[60]->policy, prefixId);
+    const Announcement& ann40 = requireRoute(*g.nodes[40]->policy, prefixId);
 
     assert(ann20.next_hop_asn == 30);
     assert(ann20.recv_relationship == Relationship::CUSTOMER);
-    assert((ann20.as_path == std::deque<int>{20, 30}));
+    assert((pathFromCurrentToOrigin(ann20) == std::vector<int>{20, 30}));
 
     assert(ann10.next_hop_asn == 20);
     assert(ann10.recv_relationship == Relationship::CUSTOMER);
-    assert((ann10.as_path == std::deque<int>{10, 20, 30}));
+    assert((pathFromCurrentToOrigin(ann10) == std::vector<int>{10, 20, 30}));
 
     assert(ann50.next_hop_asn == 20);
     assert(ann50.recv_relationship == Relationship::PEER);
-    assert((ann50.as_path == std::deque<int>{50, 20, 30}));
+    assert((pathFromCurrentToOrigin(ann50) == std::vector<int>{50, 20, 30}));
 
     assert(ann60.next_hop_asn == 50);
     assert(ann60.recv_relationship == Relationship::PROVIDER);
-    assert((ann60.as_path == std::deque<int>{60, 50, 20, 30}));
+    assert((pathFromCurrentToOrigin(ann60) == std::vector<int>{60, 50, 20, 30}));
 
     assert(ann40.next_hop_asn == 10);
     assert(ann40.recv_relationship == Relationship::PROVIDER);
-    assert((ann40.as_path == std::deque<int>{40, 10, 20, 30}));
+    assert((pathFromCurrentToOrigin(ann40) == std::vector<int>{40, 10, 20, 30}));
 
     std::cout << "✅ test_propagation_up_across_down passed\n";
 }
@@ -256,11 +265,12 @@ void test_peer_routes_do_not_propagate_to_other_peers_or_providers() {
     auto ranks = g.flattenGraph();
     g.seedGraph(30, "2001:db8::/32");
     g.propagate(ranks);
+    const PrefixId prefixId = *g.findPrefixId("2001:db8::/32");
 
-    assert(g.nodes[30]->policy->getLocalRib().count("2001:db8::/32") == 1);
-    assert(g.nodes[20]->policy->getLocalRib().count("2001:db8::/32") == 1);
-    assert(g.nodes[10]->policy->getLocalRib().count("2001:db8::/32") == 0);
-    assert(g.nodes[40]->policy->getLocalRib().count("2001:db8::/32") == 0);
+    assert(g.nodes[30]->policy->hasRoute(prefixId));
+    assert(g.nodes[20]->policy->hasRoute(prefixId));
+    assert(!g.nodes[10]->policy->hasRoute(prefixId));
+    assert(!g.nodes[40]->policy->hasRoute(prefixId));
 
     std::cout << "✅ test_peer_routes_do_not_propagate_to_other_peers_or_providers passed\n";
 }
@@ -269,15 +279,16 @@ void test_as_path_loop_is_rejected() {
     BGP bgp;
 
     Announcement ann;
-    ann.prefix = "1.1.1.0/24";
-    ann.as_path = {20, 30, 10};
+    const std::vector<int> loopPath{10, 30, 20};
+    ann.as_path = makePathData(loopPath);
     ann.next_hop_asn = 20;
     ann.recv_relationship = Relationship::CUSTOMER;
 
-    bgp.enqueueAnnouncement(ann);
+    const PrefixId prefixId = 1;
+    bgp.enqueueAnnouncement(prefixId, ann);
     bgp.processReceived(10);
 
-    assert(bgp.getLocalRib().count("1.1.1.0/24") == 0);
+    assert(!bgp.hasRoute(prefixId));
 
     std::cout << "✅ test_as_path_loop_is_rejected passed\n";
 }
@@ -289,11 +300,10 @@ void test_parser_rejects_unsupported_relationship() {
         out << "1|2|1|bgp\n";
     }
 
-    Graph g;
     bool threw = false;
 
     try {
-        Parser::parseFile(filename, g);
+        (void)Parser::parseFile(filename);
     } catch (const std::runtime_error&) {
         threw = true;
     }
@@ -308,25 +318,27 @@ void test_rov_drops_invalid_announcements() {
     ROV rov;
 
     Announcement invalid;
-    invalid.prefix = "1.2.0.0/16";
-    invalid.as_path = {20};
+    const std::vector<int> invalidPath{20};
+    invalid.as_path = makePathData(invalidPath);
     invalid.next_hop_asn = 20;
     invalid.recv_relationship = Relationship::CUSTOMER;
     invalid.rov_invalid = true;
 
     Announcement valid = invalid;
     valid.next_hop_asn = 30;
-    valid.as_path = {30};
+    const std::vector<int> validPath{30};
+    valid.as_path = makePathData(validPath);
     valid.rov_invalid = false;
 
-    rov.enqueueAnnouncement(invalid);
-    rov.enqueueAnnouncement(valid);
+    const PrefixId prefixId = 2;
+    rov.enqueueAnnouncement(prefixId, invalid);
+    rov.enqueueAnnouncement(prefixId, valid);
     rov.processReceived(10);
 
-    assert(rov.getLocalRib().count("1.2.0.0/16") == 1);
-    const Announcement& stored = rov.getLocalRib().at("1.2.0.0/16");
+    assert(rov.hasRoute(prefixId));
+    const Announcement& stored = requireRoute(rov, prefixId);
     assert(stored.next_hop_asn == 30);
-    assert(stored.as_path == std::deque<int>({10, 30}));
+    assert((pathFromCurrentToOrigin(stored) == std::vector<int>{10, 30}));
 
     std::cout << "✅ test_rov_drops_invalid_announcements passed\n";
 }
@@ -426,6 +438,7 @@ void runDatasetRegressionCase(const std::filesystem::path& datasetDir, const std
     auto ranks = graph.flattenGraph();
     graph.propagate(ranks);
 
+    std::filesystem::create_directories("tests");
     const std::filesystem::path outputPath = std::filesystem::path("tests") / outputFilename;
     Simulator::dumpCSV(graph, outputPath.string());
 
@@ -438,17 +451,17 @@ void runDatasetRegressionCase(const std::filesystem::path& datasetDir, const std
 }
 
 void test_bench2_prefix_dataset_regression() {
-    runDatasetRegressionCase("bench 2/prefix", "bench2_prefix_regression.csv");
+    runDatasetRegressionCase("bench/prefix", "bench_prefix_regression.csv");
     std::cout << "✅ test_bench2_prefix_dataset_regression passed\n";
 }
 
 void test_bench2_many_dataset_regression() {
-    runDatasetRegressionCase("bench 2/many", "bench2_many_regression.csv");
+    runDatasetRegressionCase("bench/many", "bench_many_regression.csv");
     std::cout << "✅ test_bench2_many_dataset_regression passed\n";
 }
 
 void test_bench2_subprefix_dataset_regression() {
-    runDatasetRegressionCase("bench 2/subprefix", "bench2_subprefix_regression.csv");
+    runDatasetRegressionCase("bench/subprefix", "bench_subprefix_regression.csv");
     std::cout << "✅ test_bench2_subprefix_dataset_regression passed\n";
 }
 
@@ -456,6 +469,8 @@ void test_bench2_subprefix_dataset_regression() {
 // MAIN TEST RUNNER
 // =========================
 int main() {
+    const auto suiteStart = std::chrono::steady_clock::now();
+
     test_basic_graph();
     test_cycle_detection();
     test_no_cycle();
@@ -476,6 +491,11 @@ int main() {
     test_bench2_many_dataset_regression();
     test_bench2_subprefix_dataset_regression();
 
+    const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - suiteStart
+    ).count();
+
     std::cout << "\n🎉 All tests passed!\n";
+    std::cout << "Total test time: " << totalMs << " ms\n";
     return 0;
 }

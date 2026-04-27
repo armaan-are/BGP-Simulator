@@ -7,10 +7,12 @@
 class AS {
 public:
     int asn;
+    int denseIndex = -1;
 
-    std::vector<std::weak_ptr<AS>> providers;
-    std::vector<std::weak_ptr<AS>> customers;
-    std::vector<std::weak_ptr<AS>> peers;
+    std::vector<AS*> providers;
+    std::vector<AS*> customers;
+    std::vector<AS*> peers;
+    bool rovEnabled = false;
 
     explicit AS(int asn);
     void enableROV();

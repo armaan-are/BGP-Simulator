@@ -2,9 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
 #include <stdexcept>
 
 namespace {
@@ -17,13 +17,24 @@ std::string trim(std::string value) {
     return value;
 }
 
+bool parseIntToken(const std::string& token, int& value) {
+    const char* begin = token.data();
+    const char* end = begin + token.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    return ec == std::errc() && ptr == end;
+}
+
 std::vector<std::string> splitCSVLine(const std::string& line) {
     std::vector<std::string> fields;
-    std::stringstream ss(line);
-    std::string field;
-
-    while (std::getline(ss, field, ',')) {
-        fields.push_back(trim(field));
+    std::size_t start = 0;
+    while (start <= line.size()) {
+        const std::size_t comma = line.find(',', start);
+        const std::size_t end = comma == std::string::npos ? line.size() : comma;
+        fields.emplace_back(trim(line.substr(start, end - start)));
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
     }
 
     return fields;
@@ -123,8 +134,15 @@ std::vector<SeedAnnouncement> DatasetLoader::loadAnnouncements(const std::string
             );
         }
 
+        int seedAsn = 0;
+        if (!parseIntToken(fields[0], seedAsn)) {
+            throw std::runtime_error(
+                "Invalid ASN in announcements CSV file " + filename + " at line " + std::to_string(lineNumber)
+            );
+        }
+
         announcements.push_back({
-            std::stoi(fields[0]),
+            seedAsn,
             fields[1],
             parseBool(fields[2]),
         });
@@ -148,7 +166,11 @@ std::unordered_set<int> DatasetLoader::loadROVASNs(const std::string& filename) 
             continue;
         }
 
-        rovAsns.insert(std::stoi(line));
+        int asn = 0;
+        if (!parseIntToken(line, asn)) {
+            throw std::runtime_error("Invalid ASN in ROV file: " + filename);
+        }
+        rovAsns.insert(asn);
     }
 
     return rovAsns;

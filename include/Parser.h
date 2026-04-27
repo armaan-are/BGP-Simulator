@@ -1,10 +1,16 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include "Graph.h"
+
+struct ParsedGraphData {
+    std::vector<std::pair<int, int>> providerCustomerEdges;
+    std::vector<std::pair<int, int>> peerEdges;
+    int maxAsn = -1;
+};
 
 class Parser {
 public:
-    static void parseFile(const std::string& filename, Graph& graph);
+    static ParsedGraphData parseFile(const std::string& filename);
 };
-
